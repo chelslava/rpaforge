@@ -127,7 +127,7 @@ ignore = [
 "tests/*" = ["ARG001", "SIM117", "F841"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["rpaforge", "rpaforge_libraries"]
+known-first-party = ["rpaforge", "rpaforge_libraries", "rpaforge_orchestrator"]
 
 [tool.mypy]
 python_version = "3.12"
@@ -229,7 +229,7 @@ disable_error_code = ["attr-defined", "union-attr"]
 fail_under = 75
 
 [tool.pytest.ini_options]
-testpaths = ["packages/core/tests", "packages/libraries/tests"]
+testpaths = ["packages/core/tests", "packages/libraries/tests", "packages/orchestrator/tests"]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
 addopts = "-v --tb=short"

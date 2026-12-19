@@ -58,7 +58,7 @@ jobs:
       # Run mypy type checking across both source trees.
       # mypy is configured via pyproject.toml at the repo root.
       - name: Run mypy
-        run: mypy packages/core/src packages/libraries/src
+        run: mypy packages/core/src packages/libraries/src packages/orchestrator/src
 
   test:
     # Matrix strategy tests every supported Python version on every supported OS,
@@ -116,6 +116,7 @@ jobs:
           else
             uv pip install -e packages/libraries
           fi
+          uv pip install -e packages/orchestrator
           uv pip install pytest pytest-asyncio pytest-cov
 
       # Run pytest for core package with coverage.
@@ -138,6 +139,15 @@ jobs:
           COV_ARGS="--cov=packages/libraries/src --cov-report=xml --cov-append"
           if [ "${{ matrix.install-extras }}" = "false" ]; then COV_ARGS=""; fi
           uv run --no-project python -m pytest packages/libraries/tests -v --tb=short $COV_ARGS
+
+      # Orchestrator skeleton (issue #923): separate pytest invocation because
+      # each package's tests/ directory is its own top-level `tests` package.
+      - name: Run orchestrator tests
+        shell: bash
+        run: |
+          COV_ARGS="--cov=packages/orchestrator/src --cov-report=xml --cov-append"
+          if [ "${{ matrix.install-extras }}" = "false" ]; then COV_ARGS=""; fi
+          uv run --no-project python -m pytest packages/orchestrator/tests -v --tb=short $COV_ARGS
 
       # Combined core+libraries gate on the canonical leg (the one that uploads
       # to Codecov). Threshold lives in pyproject [tool.coverage.report]
@@ -303,10 +313,12 @@ jobs:
       - name: Install build tools
         run: uv venv && uv pip install build
 
-      # Build source distribution and wheel for the root project.
-      # Artifacts land in dist/ for the upload step.
+      # Build source distribution and wheel for the root project and the
+      # optional orchestrator package (issue #923). Artifacts land in dist/.
       - name: Build packages
-        run: uv run --no-project python -m build
+        run: |
+          uv run --no-project python -m build
+          uv run --no-project python -m build packages/orchestrator --outdir dist
 
       # Persist the built distributions as a downloadable workflow artifact.
       # Other workflows (e.g. release.yml) or manual inspection can use these

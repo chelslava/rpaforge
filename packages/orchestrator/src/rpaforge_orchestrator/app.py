@@ -1,0 +1,399 @@
+"""HTTP control-plane skeleton for ``rpaforge-orchestrator`` (ADR-008, issue #923).
+
+Mirrors ``rpaforge.runner.serve``'s security and HTTP posture:
+
+- stdlib :class:`~http.server.ThreadingHTTPServer`, loopback bind by default;
+- non-loopback binds refuse to start without TLS unless ``allow_insecure``
+  is set explicitly;
+- scoped bearer tokens (:class:`~rpaforge.runner.serve_security.TokenRegistry`)
+  with ``admin`` / ``trigger`` / ``read`` and per-IP auth-failure rate limiting;
+- deny-by-default CORS (``Vary: Origin``, optional ``--deny-cross-origin``);
+- ``GET /healthz`` and ``GET /metrics`` open for load balancers with shrunk
+  anonymous payloads, plus ``GET /orchestrator/v1/status`` behind ``read``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import ssl
+import time
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from rpaforge.runner.serve_security import (
+    SCOPE_READ,
+    AuthRateLimiter,
+    TokenRegistry,
+)
+from rpaforge_orchestrator._version import __version__
+from rpaforge_orchestrator.leader import DEFAULT_LEADER_LOCK_KEY, PgAdvisoryLeader
+from rpaforge_orchestrator.store import OrchestratorControlPlane
+
+logger = logging.getLogger("rpaforge_orchestrator.app")
+
+#: Hosts treated as loopback for the TLS refusal check (mirrors serve #908).
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+#: Default listen port (serve uses 8765).
+DEFAULT_PORT = 8770
+
+
+class OrchestratorSecurityError(RuntimeError):
+    """Raised for insecure orchestrator configurations that must fail closed."""
+
+
+@dataclass
+class OrchestratorConfig:
+    """Configuration for the ``rpaforge-orchestrator`` control plane."""
+
+    dsn: str | None = None
+    host: str = "127.0.0.1"
+    port: int = DEFAULT_PORT
+    token: str | None = None
+    token_file: Path | str | None = None
+    tls_certfile: Path | str | None = None
+    tls_keyfile: Path | str | None = None
+    allow_insecure: bool = False
+    require_auth_health: bool = False
+    deny_cross_origin: bool = False
+    auth_max_failures: int = 10
+    auth_refill_per_minute: float = 5.0
+    leader_lock_key: int = DEFAULT_LEADER_LOCK_KEY
+    leader_poll_interval: float = 2.0
+    quiet: bool = False
+
+
+class OrchestratorApp:
+    """HTTP-agnostic request logic for the orchestrator skeleton."""
+
+    def __init__(
+        self,
+        config: OrchestratorConfig,
+        control_plane: OrchestratorControlPlane | None = None,
+        leader: PgAdvisoryLeader | None = None,
+    ) -> None:
+        self.config = config
+        self.control_plane = (
+            control_plane
+            if control_plane is not None
+            else OrchestratorControlPlane(config.dsn)
+        )
+        self.tokens = TokenRegistry(config.token, config.token_file)
+        self.limiter = AuthRateLimiter(
+            config.auth_max_failures, config.auth_refill_per_minute
+        )
+        self.leader = leader
+        self._started_monotonic = time.monotonic()
+
+    def stop(self) -> None:
+        """Stop background workers owned by the app."""
+        if self.leader is not None:
+            self.leader.stop()
+
+    def _leader_snapshot(self) -> dict[str, Any]:
+        if self.leader is None:
+            return {
+                "lock_key": self.config.leader_lock_key,
+                "is_leader": False,
+                "leader_since": None,
+                "last_error": None,
+            }
+        return self.leader.snapshot()
+
+    def health_payload(self, authenticated: bool = True) -> dict[str, Any]:
+        """Liveness document for ``GET /healthz`` (shrunk while anonymous)."""
+        if not authenticated:
+            return {"status": "ok"}
+        return {
+            "status": "ok",
+            "service": "rpaforge-orchestrator",
+            "version": __version__,
+            "control_plane": "postgres",
+            "is_leader": self._leader_snapshot()["is_leader"],
+            "uptime_sec": round(time.monotonic() - self._started_monotonic, 3),
+        }
+
+    def metrics_payload(self, authenticated: bool = True) -> dict[str, Any]:
+        """Control-plane and leader metrics for ``GET /metrics``."""
+        if not authenticated:
+            return {
+                "service": "rpaforge-orchestrator",
+                "stats": "auth required for orchestrator statistics",
+            }
+        try:
+            control_plane = self.control_plane.stats()
+        except Exception as exc:  # noqa: BLE001 - metrics must still answer
+            logger.warning("Control-plane stats failed: %s", exc)
+            control_plane = {
+                "backend": "postgres",
+                "reachable": False,
+                "error": f"{exc.__class__.__name__}: {exc}",
+            }
+        return {
+            "service": "rpaforge-orchestrator",
+            "version": __version__,
+            "control_plane": control_plane,
+            "leader": self._leader_snapshot(),
+        }
+
+    def status_payload(
+        self,
+        authorization_header: str | None = None,
+        token_header: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """``GET /orchestrator/v1/status`` — read-scoped control-plane status."""
+        denied = self._authorize(SCOPE_READ, authorization_header, token_header)
+        if denied is not None:
+            return denied
+        return 200, {
+            "service": "rpaforge-orchestrator",
+            "version": __version__,
+            "control_plane": self.control_plane.stats(),
+            "leader": self._leader_snapshot(),
+        }
+
+    def _authorize(
+        self,
+        required_scope: str,
+        authorization_header: str | None,
+        token_header: str | None,
+    ) -> tuple[int, dict[str, Any]] | None:
+        """Scoped auth gate; returns an error tuple, or ``None`` when allowed."""
+        if not self.tokens.configured:
+            return 403, {
+                "error": "auth disabled: RPAFORGE_ORCHESTRATOR_TOKEN is not configured"
+            }
+        provided: str | None = None
+        if authorization_header:
+            scheme, _, credential = authorization_header.partition(" ")
+            provided = credential.strip() if scheme.lower() == "bearer" else None
+        if provided is None:
+            provided = token_header
+        if not provided:
+            return 401, {"error": "invalid or missing auth token"}
+        scope = self.tokens.lookup(provided)
+        if scope is None:
+            return 401, {"error": "invalid or missing auth token"}
+        if not self.tokens.allows(scope, required_scope):
+            return 403, {
+                "error": (
+                    f"token scope {scope!r} is not sufficient for this "
+                    f"endpoint (requires {required_scope!r})"
+                )
+            }
+        return None
+
+
+def make_handler(app: OrchestratorApp) -> type[BaseHTTPRequestHandler]:
+    """Build a request-handler class bound to an :class:`OrchestratorApp`."""
+
+    class OrchestratorRequestHandler(BaseHTTPRequestHandler):
+        """Thin HTTP adapter over :class:`OrchestratorApp`."""
+
+        server_version = f"rpaforge-orchestrator/{__version__}"
+
+        def _send_json(
+            self,
+            status: int,
+            payload: dict[str, Any],
+            headers: dict[str, str] | None = None,
+        ) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            # Deny-by-default CORS: never emit Access-Control-Allow-* (#908).
+            self.send_header("Vary", "Origin")
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _client_ip(self) -> str:
+            return self.client_address[0] if self.client_address else "unknown"
+
+        def _auth_error(
+            self, required_scope: str
+        ) -> tuple[int, dict[str, Any], dict[str, str]] | None:
+            """Scoped gate + per-IP failure-rate limiter (429 + Retry-After)."""
+            denied = app._authorize(
+                required_scope,
+                self.headers.get("Authorization"),
+                self.headers.get("X-Auth-Token"),
+            )
+            if denied is None:
+                app.limiter.reset(self._client_ip())
+                return None
+            status, payload = denied
+            if status == 401:
+                allowed, retry_after = app.limiter.consume_failure(self._client_ip())
+                if not allowed:
+                    return (
+                        429,
+                        {"error": "too many failed auth attempts; slow down"},
+                        {"Retry-After": str(max(1, math.ceil(retry_after)))},
+                    )
+            return status, payload, {}
+
+        def _cross_origin_denied(self) -> bool:
+            return bool(app.config.deny_cross_origin and self.headers.get("Origin"))
+
+        def _health_or_metrics(self, path: str) -> None:
+            authenticated = True
+            if app.config.require_auth_health:
+                denied = self._auth_error(SCOPE_READ)
+                if denied is not None:
+                    status, payload, headers = denied
+                    self._send_json(status, payload, headers)
+                    return
+            else:
+                provided = None
+                auth_header = self.headers.get("Authorization")
+                if auth_header:
+                    scheme, _, credential = auth_header.partition(" ")
+                    provided = (
+                        credential.strip() if scheme.lower() == "bearer" else None
+                    )
+                if provided is None:
+                    provided = self.headers.get("X-Auth-Token")
+                authenticated = bool(provided and app.tokens.lookup(provided))
+            payload = (
+                app.health_payload(authenticated)
+                if path == "/healthz"
+                else app.metrics_payload(authenticated)
+            )
+            self._send_json(200, payload)
+
+        def do_GET(self) -> None:  # noqa: N802 (stdlib naming)
+            path = self.path.split("?", 1)[0]
+            if self._cross_origin_denied():
+                self._send_json(403, {"error": "cross-origin requests are denied"})
+                return
+            if path in ("/healthz", "/metrics"):
+                self._health_or_metrics(path)
+                return
+            denied = self._auth_error(SCOPE_READ)
+            if denied is not None:
+                status, payload, headers = denied
+                self._send_json(status, payload, headers)
+                return
+            if path == "/orchestrator/v1/status":
+                status, payload = app.status_payload(
+                    authorization_header=self.headers.get("Authorization"),
+                    token_header=self.headers.get("X-Auth-Token"),
+                )
+                self._send_json(status, payload)
+                return
+            self._send_json(404, {"error": f"unknown path {path}"})
+
+        def _method_not_allowed(self) -> None:
+            if self._cross_origin_denied():
+                self._send_json(403, {"error": "cross-origin requests are denied"})
+                return
+            path = self.path.split("?", 1)[0]
+            if path in ("/healthz", "/metrics"):
+                self._send_json(405, {"error": "method not allowed"})
+                return
+            denied = self._auth_error(SCOPE_READ)
+            if denied is not None:
+                status, payload, headers = denied
+                self._send_json(status, payload, headers)
+                return
+            self._send_json(404, {"error": f"unknown path {path}"})
+
+        do_POST = _method_not_allowed
+        do_PUT = _method_not_allowed
+        do_DELETE = _method_not_allowed
+        do_PATCH = _method_not_allowed
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            logger.debug("%s - %s", self.address_string(), format % args)
+
+    return OrchestratorRequestHandler
+
+
+def build_server(
+    config: OrchestratorConfig,
+    control_plane: OrchestratorControlPlane | None = None,
+    leader: PgAdvisoryLeader | None = None,
+) -> tuple[ThreadingHTTPServer, OrchestratorApp]:
+    """Create (but do not start) the orchestrator HTTP server for ``config``.
+
+    Inherits serve's security posture (#908): non-loopback binds without TLS
+    are refused unless ``allow_insecure`` is set explicitly.
+    """
+    tls_enabled = bool(config.tls_certfile) and bool(config.tls_keyfile)
+    if bool(config.tls_certfile) != bool(config.tls_keyfile):
+        raise OrchestratorSecurityError(
+            "--tls-certfile and --tls-keyfile must be provided together"
+        )
+    loopback = config.host in _LOOPBACK_HOSTS
+    if not tls_enabled and not loopback and not config.allow_insecure:
+        raise OrchestratorSecurityError(
+            f"refusing to bind non-loopback {config.host!r} without TLS: "
+            "provide --tls-certfile/--tls-keyfile or pass --allow-insecure "
+            "explicitly (bearer tokens would cross the wire in clear text)"
+        )
+
+    app = OrchestratorApp(config, control_plane=control_plane, leader=leader)
+    owns_leader = app.leader is None
+    if owns_leader:
+        app.leader = PgAdvisoryLeader(
+            config.dsn,
+            lock_key=config.leader_lock_key,
+            poll_interval=config.leader_poll_interval,
+        )
+    assert app.leader is not None
+    app.leader.start()
+
+    try:
+        httpd = ThreadingHTTPServer((config.host, config.port), make_handler(app))
+    except Exception:
+        if owns_leader:
+            app.stop()
+        raise
+    if tls_enabled:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(
+            certfile=str(config.tls_certfile), keyfile=str(config.tls_keyfile)
+        )
+        httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+    bound_host = str(httpd.server_address[0])
+    bound_port = int(httpd.server_address[1])
+    scheme = "https" if tls_enabled else "http"
+    message = (
+        f"orchestrator: listening on {scheme}://{bound_host}:{bound_port} "
+        "control_plane=postgres"
+    )
+    if not app.tokens.configured:
+        message += " (API DISABLED: RPAFORGE_ORCHESTRATOR_TOKEN not set)"
+    if not tls_enabled and not loopback and config.allow_insecure:
+        message += " (INSECURE: non-loopback bind without TLS, per --allow-insecure)"
+        logger.warning(
+            "Non-loopback bind without TLS allowed via --allow-insecure; "
+            "bearer tokens are transmitted in clear text"
+        )
+    if not config.quiet:
+        print(message, flush=True)
+    logger.info(message)
+    return httpd, app
+
+
+def serve(
+    config: OrchestratorConfig,
+    control_plane: OrchestratorControlPlane | None = None,
+) -> int:
+    """Run the orchestrator until interrupted. Returns process exit code."""
+    httpd, app = build_server(config, control_plane=control_plane)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("Orchestrator interrupted; shutting down")
+    finally:
+        app.stop()
+        httpd.server_close()
+    return 0

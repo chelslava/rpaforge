@@ -338,3 +338,40 @@ ENTRYPOINT ["rpaforge-runner", "run", "/app/workflow.forge", "--json"]
 ### Windows Task Scheduler / Cron
 
 Configure the action to run `rpaforge-runner.exe run C:\Automations\workflow.forge --json` and inspect exit code `0` for success monitoring.
+
+---
+
+## 7. Fleet Control Plane (`rpaforge-orchestrator`, ADR-008)
+
+For fleets that need a single coordination point across runner hosts, the
+optional `rpaforge-orchestrator` package (issue #923) provides a standalone
+control-plane service. It is **not** required for single-host runs or the
+shared-Postgres multi-Studio topology above, and `rpaforge-core` / Studio
+never import it.
+
+- **Stack:** stdlib `ThreadingHTTPServer` + TLS with the exact `serve`
+  security posture (`--token` / `--token-file` with `admin`/`trigger`/`read`
+  scopes and hot-reload, per-IP auth-failure rate limiting, deny-by-default
+  CORS, and refusal to bind non-loopback without TLS unless
+  `--allow-insecure` is passed). No FastAPI or Redis.
+- **Storage:** namespaced `orchestrator_*` tables created additively in the
+  **same PostgreSQL database** as the queue (`--dsn` /
+  `RPAFORGE_ORCHESTRATOR_DSN` / `RPAFORGE_PG_DSN`). There is no SQLite
+  control-plane.
+- **Leader election:** running N orchestrator processes against one DSN
+  elects exactly one leader via a session-level PostgreSQL advisory lock
+  (`--leader-lock-key`, `--leader-poll-interval`). If the leader stops or its
+  database session drops, PostgreSQL releases the lock and a follower takes
+  over; `GET /healthz` and `GET /metrics` report `is_leader`.
+
+```bash
+uv pip install -e packages/orchestrator
+
+rpaforge-orchestrator \
+  --dsn "postgresql://rpaforge:secret@db.internal:5432/rpaforge" \
+  --host 127.0.0.1 --port 8770 \
+  --token-file ./orchestrator-tokens.txt
+
+curl -s http://127.0.0.1:8770/healthz
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8770/orchestrator/v1/status
+```

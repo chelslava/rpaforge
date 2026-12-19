@@ -46,12 +46,14 @@ Knowledge rules: `D:\Repo\RepoBase\knowledge-base\knowledge-rules.md`
 # 1. Install Python packages in development mode (use uv for speed)
 uv pip install -e packages/core
 uv pip install -e packages/libraries
+uv pip install -e packages/orchestrator   # optional fleet control plane (ADR-008)
 
 # 2. Install Studio UI dependencies
 cd packages/studio && pnpm install && cd ../..
 
 # 3. Verify installation
 pytest packages/core/tests -v          # Python tests
+pytest packages/orchestrator/tests -v  # Orchestrator tests (run separately: top-level `tests` package)
 cd packages/studio && pnpm test        # UI tests
 ```
 
@@ -108,7 +110,8 @@ rpaforge/
 │   │       ├── stores/          # Zustand state
 │   │       └── hooks/           # Custom hooks
 │   │
-│   └── orchestrator/            # Control Tower (future)
+│   └── orchestrator/            # Optional fleet control plane (ADR-008: stdlib HTTP+TLS, pg, leader election)
+│       └── src/rpaforge_orchestrator/
 └── docs/
 ```
 
