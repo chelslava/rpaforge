@@ -72,8 +72,9 @@ class SecretRedactionFilter(logging.Filter):
                     )
             if record.exc_text:
                 record.exc_text = self.redact(record.exc_text)
-            if record.exc_info is not None and record.exc_info[1] is not None:
-                exc = record.exc_info[1]
+            exc_info = record.exc_info
+            if exc_info and exc_info[1] is not None:
+                exc = exc_info[1]
                 exc.args = tuple(
                     self.redact(arg) if isinstance(arg, str) else arg
                     for arg in exc.args
