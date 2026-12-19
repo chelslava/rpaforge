@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import threading
+import time
 from http.server import ThreadingHTTPServer
 from typing import Any
 
@@ -230,6 +231,9 @@ class TestBuildServer:
             leader=leader,
         )
         try:
+            deadline = time.monotonic() + 3.0
+            while not leader.is_leader and time.monotonic() < deadline:
+                time.sleep(0.02)
             assert leader.is_leader is True
             assert app.health_payload()["is_leader"] is True
             status, payload = app.status_payload("Bearer tok")

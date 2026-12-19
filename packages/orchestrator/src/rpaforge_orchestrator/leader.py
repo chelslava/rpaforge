@@ -53,6 +53,7 @@ class PgAdvisoryLeader:
         self._reconnect_delay = max(0.05, float(reconnect_delay))
         self._on_change = on_change
         self._stop = threading.Event()
+        self._ready = threading.Event()
         self._state_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._is_leader = False
@@ -80,18 +81,26 @@ class PgAdvisoryLeader:
                 "last_error": self._last_error,
             }
 
-    def start(self) -> None:
-        """Start the background election loop (idempotent)."""
+    def start(self, ready_timeout: float = 2.0) -> None:
+        """Start the background election loop (idempotent).
+
+        Waits up to ``ready_timeout`` seconds for the first election attempt
+        (success, follower verdict, or connection error) so callers such as
+        ``build_server`` observe an initialized leadership state on return.
+        """
         with self._state_lock:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
+            self._ready.clear()
             self._thread = threading.Thread(
                 target=self._run,
                 name="rpaforge-orchestrator-leader",
                 daemon=True,
             )
             self._thread.start()
+        if ready_timeout > 0:
+            self._ready.wait(timeout=ready_timeout)
 
     def stop(self, timeout: float = 5.0) -> None:
         """Stop the loop, release the advisory lock and close the session."""
@@ -179,27 +188,33 @@ class PgAdvisoryLeader:
                 self._on_change(value)
 
     def _run(self) -> None:
-        while not self._stop.is_set():
-            conn = None
-            try:
-                conn = self._new_connection()
-                while not self._stop.is_set():
-                    if not self._try_lock(conn):
-                        self._set_leader(False)
-                        self._stop.wait(self._poll_interval)
-                        continue
-                    self._set_leader(True)
-                    # Hold the session: keepalive until stopped or broken.
-                    while not self._stop.wait(self._poll_interval):
-                        self._keepalive(conn)
-                    break
-            except Exception as exc:  # noqa: BLE001 - election loop must survive
-                self._set_leader(False, error=f"{exc.__class__.__name__}: {exc}")
-                logger.warning("Leader-election connection error: %s", exc)
-            finally:
-                if conn is not None:
-                    with contextlib.suppress(Exception):
-                        conn.close()
-                self._set_leader(False)
-            if not self._stop.is_set():
-                self._stop.wait(self._reconnect_delay)
+        try:
+            while not self._stop.is_set():
+                conn = None
+                try:
+                    conn = self._new_connection()
+                    while not self._stop.is_set():
+                        acquired = self._try_lock(conn)
+                        self._ready.set()
+                        if not acquired:
+                            self._set_leader(False)
+                            self._stop.wait(self._poll_interval)
+                            continue
+                        self._set_leader(True)
+                        # Hold the session: keepalive until stopped or broken.
+                        while not self._stop.wait(self._poll_interval):
+                            self._keepalive(conn)
+                        break
+                except Exception as exc:  # noqa: BLE001 - election loop must survive
+                    self._ready.set()
+                    self._set_leader(False, error=f"{exc.__class__.__name__}: {exc}")
+                    logger.warning("Leader-election connection error: %s", exc)
+                finally:
+                    if conn is not None:
+                        with contextlib.suppress(Exception):
+                            conn.close()
+                    self._set_leader(False)
+                if not self._stop.is_set():
+                    self._stop.wait(self._reconnect_delay)
+        finally:
+            self._ready.set()
