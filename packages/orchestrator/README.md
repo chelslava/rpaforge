@@ -51,10 +51,35 @@ explicitly (bearer tokens would cross the wire in clear text).
 - `GET /orchestrator/v1/runners` — fleet runner registry (`read` scope).
   Runners whose `last_seen` is older than `--runner-stale-after-sec`
   (default `90`) drop out unless `?include_dead=1` is passed.
+- `GET /orchestrator/v1/schedules` — list server-side cron schedules
+  (`read` scope).
+- `PUT /orchestrator/v1/schedules/{name}` — validate and upsert one schedule
+  (`admin` scope). Body: `{"queue", "cron", "diagram_path", "variables"?,
+  "priority"?, "reference"?, "missed_run_policy"?}`.
+- `DELETE /orchestrator/v1/schedules/{name}` — remove a schedule (`admin`
+  scope; `404` when absent). `/schedules[/{name}]` is accepted as an alias
+  for existing Control Tower clients.
 
 Tokens come from `--token` (`RPAFORGE_ORCHESTRATOR_TOKEN`) and/or
 `--token-file` with one `TOKEN[:SCOPE]` entry per line (`admin` | `trigger`
 | `read`; bare entries are `admin`), hot-reloaded on change.
+
+### Server-side schedules (single enqueuer)
+
+Schedules live in `orchestrator_schedules` and their last-enqueued cursors in
+`orchestrator_schedule_state` in the same PostgreSQL database — no same-host
+JSON/state files. Only the advisory-lock **leader** evaluates schedules
+(`--schedule-poll-interval`, default `5s`; `0` disables the loop), and every
+due window `(last_enqueued, now]` is claimed with a single atomic monotonic
+upsert before enqueueing via `PostgreSQLQueueStore` — N orchestrators (or N
+daemons) never double-fire a due occurrence. Cron syntax, `skip`/`catch_up`
+semantics, and the `10000`-occurrence catch-up bound are shared verbatim with
+`rpaforge.runner.schedules`.
+
+Use `--schedules-file ./schedules.json` to seed/upsert a JSON array of specs
+(each with a `"queue"` key) on startup. On fleet daemons registered with
+`--orchestrator`, local `daemon --schedules` logs a deprecation warning;
+single-host `daemon --schedules` without `--orchestrator` is unchanged.
 
 ### Daemon registration
 

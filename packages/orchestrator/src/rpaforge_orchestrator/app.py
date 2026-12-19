@@ -26,7 +26,9 @@ from pathlib import Path
 from typing import Any
 
 from rpaforge.runner.logging import EventLogger
+from rpaforge.runner.schedules import ScheduleConfigError, parse_schedule_entry
 from rpaforge.runner.serve_security import (
+    SCOPE_ADMIN,
     SCOPE_READ,
     SCOPE_TRIGGER,
     AuthRateLimiter,
@@ -34,6 +36,10 @@ from rpaforge.runner.serve_security import (
 )
 from rpaforge_orchestrator._version import __version__
 from rpaforge_orchestrator.leader import DEFAULT_LEADER_LOCK_KEY, PgAdvisoryLeader
+from rpaforge_orchestrator.schedules import (
+    DEFAULT_SCHEDULE_POLL_INTERVAL,
+    OrchestratorScheduleManager,
+)
 from rpaforge_orchestrator.store import OrchestratorControlPlane
 
 logger = logging.getLogger("rpaforge_orchestrator.app")
@@ -74,8 +80,12 @@ class OrchestratorConfig:
     leader_lock_key: int = DEFAULT_LEADER_LOCK_KEY
     leader_poll_interval: float = 2.0
     runner_stale_after_sec: float = DEFAULT_RUNNER_STALE_AFTER_SEC
+    schedule_poll_interval: float = DEFAULT_SCHEDULE_POLL_INTERVAL
     quiet: bool = False
     event_logger: EventLogger | None = field(default=None, repr=False)
+    #: Optional injected queue store for schedule enqueueing (tests);
+    #: defaults to ``PostgreSQLQueueStore(config.dsn)`` on first firing.
+    queue_store: Any | None = field(default=None, repr=False)
 
 
 class OrchestratorApp:
@@ -98,10 +108,13 @@ class OrchestratorApp:
             config.auth_max_failures, config.auth_refill_per_minute
         )
         self.leader = leader
+        self.scheduler: OrchestratorScheduleManager | None = None
         self._started_monotonic = time.monotonic()
 
     def stop(self) -> None:
         """Stop background workers owned by the app."""
+        if self.scheduler is not None:
+            self.scheduler.stop()
         if self.leader is not None:
             self.leader.stop()
 
@@ -156,13 +169,116 @@ class OrchestratorApp:
                 "alive": 0,
                 "error": f"{exc.__class__.__name__}: {exc}",
             }
+        try:
+            schedules: dict[str, Any] = {
+                "total": self.control_plane.schedule_count(),
+                **(
+                    self.scheduler.snapshot()
+                    if self.scheduler is not None
+                    else {"enabled": False, "is_leader": False}
+                ),
+            }
+        except Exception as exc:  # noqa: BLE001 - metrics must still answer
+            schedules = {"total": 0, "error": f"{exc.__class__.__name__}: {exc}"}
         return {
             "service": "rpaforge-orchestrator",
             "version": __version__,
             "control_plane": control_plane,
             "leader": self._leader_snapshot(),
             "runners": runners,
+            "schedules": schedules,
         }
+
+    def schedules_payload(
+        self,
+        authorization_header: str | None = None,
+        token_header: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """``GET /orchestrator/v1/schedules`` — list server-side schedules."""
+        denied = self._authorize(SCOPE_READ, authorization_header, token_header)
+        if denied is not None:
+            return denied
+        return 200, {
+            "source": "orchestrator",
+            "schedules": self.control_plane.list_schedules(),
+        }
+
+    def put_schedule(
+        self,
+        name: str,
+        body: dict[str, Any],
+        authorization_header: str | None = None,
+        token_header: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """``PUT /orchestrator/v1/schedules/{name}`` — validate and upsert.
+
+        Requires ``admin`` scope (same as serve's schedule mutations); specs
+        live in Postgres, so no same-host filesystem is required.
+        """
+        denied = self._authorize(SCOPE_ADMIN, authorization_header, token_header)
+        if denied is not None:
+            return denied
+        body_name = str(body.get("name", "")).strip()
+        if body_name and body_name != name:
+            return 400, {
+                "error": f"path name {name!r} does not match body name {body_name!r}"
+            }
+        queue_name = body.get("queue")
+        if not isinstance(queue_name, str) or not queue_name.strip():
+            return 400, {
+                "error": "'queue' (non-empty target work-queue name) is required"
+            }
+        raw_spec = {
+            "name": name,
+            "cron": body.get("cron"),
+            "diagram_path": body.get("diagram_path"),
+            "variables": body.get("variables", {}),
+            "priority": body.get("priority", "Normal"),
+            "missed_run_policy": body.get("missed_run_policy", "skip"),
+        }
+        if body.get("reference") is not None:
+            raw_spec["reference"] = body["reference"]
+        try:
+            spec = parse_schedule_entry(raw_spec, label=repr(name))
+        except ScheduleConfigError as exc:
+            return 400, {"error": str(exc)}
+        saved = self.control_plane.upsert_schedule(
+            name=spec.name,
+            queue_name=queue_name.strip(),
+            spec={
+                "cron": spec.cron.expression,
+                "diagram_path": spec.diagram_path,
+                "variables": dict(spec.variables),
+                "priority": spec.priority,
+                "missed_run_policy": spec.missed_run_policy,
+                **({"reference": spec.reference} if spec.reference is not None else {}),
+            },
+        )
+        if self.config.event_logger is not None:
+            self.config.event_logger.emit(
+                "orchestrator_schedule_upserted",
+                schedule=spec.name,
+                queue=saved["queue"],
+            )
+        return 200, {"status": "ok", "schedule": saved}
+
+    def delete_schedule(
+        self,
+        name: str,
+        authorization_header: str | None = None,
+        token_header: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """``DELETE /orchestrator/v1/schedules/{name}`` — remove one schedule."""
+        denied = self._authorize(SCOPE_ADMIN, authorization_header, token_header)
+        if denied is not None:
+            return denied
+        if not self.control_plane.delete_schedule(name):
+            return 404, {"error": f"schedule {name!r} not found"}
+        if self.config.event_logger is not None:
+            self.config.event_logger.emit(
+                "orchestrator_schedule_deleted", schedule=name
+            )
+        return 200, {"status": "deleted", "name": name}
 
     def register_runner(
         self,
@@ -438,6 +554,13 @@ def make_handler(app: OrchestratorApp) -> type[BaseHTTPRequestHandler]:
                 )
                 self._send_json(status, payload)
                 return
+            if path in ("/orchestrator/v1/schedules", "/schedules"):
+                status, payload = app.schedules_payload(
+                    authorization_header=self.headers.get("Authorization"),
+                    token_header=self.headers.get("X-Auth-Token"),
+                )
+                self._send_json(status, payload)
+                return
             self._send_json(404, {"error": f"unknown path {path}"})
 
         def do_POST(self) -> None:  # noqa: N802 (stdlib naming)
@@ -486,8 +609,70 @@ def make_handler(app: OrchestratorApp) -> type[BaseHTTPRequestHandler]:
                 return
             self._send_json(404, {"error": f"unknown path {path}"})
 
-        do_PUT = _method_not_allowed
-        do_DELETE = _method_not_allowed
+        def do_PUT(self) -> None:  # noqa: N802 (stdlib naming)
+            path = self.path.split("?", 1)[0]
+            if self._cross_origin_denied():
+                self._send_json(403, {"error": "cross-origin requests are denied"})
+                return
+            for prefix in ("/orchestrator/v1/schedules/", "/schedules/"):
+                if path.startswith(prefix):
+                    name = path[len(prefix) :].strip("/")
+                    if not name or "/" in name:
+                        self._send_json(404, {"error": f"unknown path {path}"})
+                        return
+                    denied = self._auth_error(SCOPE_ADMIN)
+                    if denied is not None:
+                        status, payload, headers = denied
+                        self._send_json(status, payload, headers)
+                        return
+                    body = self._read_json_body()
+                    if body is None:
+                        return
+                    status, payload = app.put_schedule(
+                        name,
+                        body,
+                        authorization_header=self.headers.get("Authorization"),
+                        token_header=self.headers.get("X-Auth-Token"),
+                    )
+                    self._send_json(status, payload)
+                    return
+            denied = self._auth_error(SCOPE_READ)
+            if denied is not None:
+                status, payload, headers = denied
+                self._send_json(status, payload, headers)
+                return
+            self._send_json(404, {"error": f"unknown path {path}"})
+
+        def do_DELETE(self) -> None:  # noqa: N802 (stdlib naming)
+            path = self.path.split("?", 1)[0]
+            if self._cross_origin_denied():
+                self._send_json(403, {"error": "cross-origin requests are denied"})
+                return
+            for prefix in ("/orchestrator/v1/schedules/", "/schedules/"):
+                if path.startswith(prefix):
+                    name = path[len(prefix) :].strip("/")
+                    if not name or "/" in name:
+                        self._send_json(404, {"error": f"unknown path {path}"})
+                        return
+                    denied = self._auth_error(SCOPE_ADMIN)
+                    if denied is not None:
+                        status, payload, headers = denied
+                        self._send_json(status, payload, headers)
+                        return
+                    status, payload = app.delete_schedule(
+                        name,
+                        authorization_header=self.headers.get("Authorization"),
+                        token_header=self.headers.get("X-Auth-Token"),
+                    )
+                    self._send_json(status, payload)
+                    return
+            denied = self._auth_error(SCOPE_READ)
+            if denied is not None:
+                status, payload, headers = denied
+                self._send_json(status, payload, headers)
+                return
+            self._send_json(404, {"error": f"unknown path {path}"})
+
         do_PATCH = _method_not_allowed
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -529,12 +714,21 @@ def build_server(
         )
     assert app.leader is not None
     app.leader.start()
+    if config.schedule_poll_interval > 0:
+        app.scheduler = OrchestratorScheduleManager(
+            config.dsn,
+            control_plane=app.control_plane,
+            leader=app.leader,
+            queue_store=config.queue_store,
+            poll_interval=config.schedule_poll_interval,
+            event_logger=config.event_logger,
+        )
+        app.scheduler.start()
 
     try:
         httpd = ThreadingHTTPServer((config.host, config.port), make_handler(app))
     except Exception:
-        if owns_leader:
-            app.stop()
+        app.stop()
         raise
     if tls_enabled:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

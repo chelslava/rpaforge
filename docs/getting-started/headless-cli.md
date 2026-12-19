@@ -403,3 +403,35 @@ rpaforge-runner daemon --queue jobs \
 curl -s -H "Authorization: Bearer $READ_TOKEN" \
   http://127.0.0.1:8770/orchestrator/v1/runners
 ```
+
+### Server-side schedule ownership (issue #925)
+
+Running `rpaforge-runner daemon --schedules` on N daemons sharing one queue
+double-fires every due cron slot (each daemon keeps a local state file). The
+orchestrator owns fleet schedules server-side instead:
+
+- Specs (`orchestrator_schedules`) and last-enqueued cursors
+  (`orchestrator_schedule_state`) live in the shared PostgreSQL database —
+  mutating schedules no longer requires same-host filesystem access.
+- Only the advisory-lock **leader** ticks (`--schedule-poll-interval`,
+  default `5s`), and each window `(last_enqueued, now]` is claimed by an
+  atomic monotonic upsert before items are enqueued into the target `queue`
+  via `PostgreSQLQueueStore`. Cron validation, `skip` / `catch_up` behavior,
+  and the `10000`-occurrence catch-up cap are identical to single-host
+  `daemon --schedules`.
+- Manage schedules over HTTP with `GET /orchestrator/v1/schedules` (`read`)
+  and `PUT` / `DELETE /orchestrator/v1/schedules/{name}` (`admin`), or seed a
+  JSON file (with `"queue"` per entry) via `--schedules-file` at startup.
+  `GET`/`PUT`/`DELETE /schedules[/{name}]` work as Control Tower-compatible
+  aliases.
+
+```bash
+curl -s -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"queue":"jobs","cron":"30 9 * * 1-5","diagram_path":"processes/invoices.process","variables":{"env":"prod"},"missed_run_policy":"catch_up"}' \
+  http://127.0.0.1:8770/orchestrator/v1/schedules/invoices-morning
+```
+
+When a daemon is started with both `--schedules` and `--orchestrator`, it logs
+a **deprecated-for-fleets** warning; single-host `daemon --schedules` without
+`--orchestrator` keeps its existing behavior.

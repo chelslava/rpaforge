@@ -15,6 +15,7 @@ from rpaforge_orchestrator.app import (
     serve,
 )
 from rpaforge_orchestrator.leader import DEFAULT_LEADER_LOCK_KEY, PgAdvisoryLeader
+from rpaforge_orchestrator.schedules import OrchestratorScheduleManager
 from rpaforge_orchestrator.store import OrchestratorControlPlane
 
 __all__ = [
@@ -22,6 +23,7 @@ __all__ = [
     "OrchestratorApp",
     "OrchestratorConfig",
     "OrchestratorControlPlane",
+    "OrchestratorScheduleManager",
     "OrchestratorSecurityError",
     "PgAdvisoryLeader",
     "__version__",

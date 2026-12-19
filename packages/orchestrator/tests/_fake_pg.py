@@ -24,6 +24,8 @@ class FakePgDatabase:
         self.tables: set[str] = set()
         self.meta: dict[str, tuple[str, Any]] = {}
         self.runners: dict[str, dict[str, Any]] = {}
+        self.schedules: dict[str, dict[str, Any]] = {}
+        self.schedule_state: dict[str, Any] = {}
         self.advisory_locks: dict[int, int] = {}
         self.sessions: dict[int, FakePgConnection] = {}
         self._next_session = 0
@@ -92,10 +94,16 @@ class FakePgCursor:
     def __init__(self, conn: FakePgConnection) -> None:
         self._conn = conn
         self._result: list[tuple[Any, ...]] = []
+        self._rowcount = 0
+
+    @property
+    def rowcount(self) -> int:
+        return self._rowcount
 
     def execute(self, query: str, params: Any = None) -> None:
         self._conn._ensure_open()
         self._result = []
+        self._rowcount = 0
         norm = re.sub(r"\s+", " ", query).strip()
         args = tuple(params or ())
         db = self._conn.db
@@ -108,6 +116,16 @@ class FakePgCursor:
         if norm.startswith("CREATE TABLE IF NOT EXISTS orchestrator_runners"):
             with db.lock:
                 db.tables.add("orchestrator_runners")
+            return
+
+        if norm.startswith("CREATE TABLE IF NOT EXISTS orchestrator_schedules"):
+            with db.lock:
+                db.tables.add("orchestrator_schedules")
+            return
+
+        if norm.startswith("CREATE TABLE IF NOT EXISTS orchestrator_schedule_state"):
+            with db.lock:
+                db.tables.add("orchestrator_schedule_state")
             return
 
         if norm.startswith("CREATE INDEX IF NOT EXISTS idx_orchestrator_runners"):
@@ -202,6 +220,69 @@ class FakePgCursor:
                 )
                 for r in rows
             ]
+            return
+
+        if norm.startswith("INSERT INTO orchestrator_schedules"):
+            name, queue_name, spec, created_at, updated_at = args
+            with db.lock:
+                assert "orchestrator_schedules" in db.tables, "schedules not migrated"
+                existing = db.schedules.get(name)
+                db.schedules[name] = {
+                    "name": name,
+                    "queue_name": queue_name,
+                    "spec": spec,
+                    "created_at": (
+                        existing["created_at"] if existing is not None else created_at
+                    ),
+                    "updated_at": updated_at,
+                }
+                self._rowcount = 1
+            return
+
+        if norm.startswith("DELETE FROM orchestrator_schedules WHERE name = %s"):
+            with db.lock:
+                removed = db.schedules.pop(args[0], None) is not None
+                self._rowcount = 1 if removed else 0
+            return
+
+        if norm.startswith("SELECT name, queue_name, spec, created_at, updated_at"):
+            with db.lock:
+                rows = sorted(db.schedules.values(), key=lambda r: r["name"])
+            self._result = [
+                (
+                    r["name"],
+                    r["queue_name"],
+                    r["spec"],
+                    r["created_at"],
+                    r["updated_at"],
+                )
+                for r in rows
+            ]
+            return
+
+        if norm == "SELECT COUNT(*) FROM orchestrator_schedules":
+            with db.lock:
+                self._result = [(len(db.schedules),)]
+            return
+
+        if norm.startswith("SELECT last_enqueued FROM orchestrator_schedule_state"):
+            with db.lock:
+                cursor = db.schedule_state.get(args[0])
+            self._result = [(cursor,)] if cursor is not None else []
+            return
+
+        if norm.startswith("INSERT INTO orchestrator_schedule_state"):
+            name, last_enqueued, _updated_at = args
+            with db.lock:
+                assert "orchestrator_schedule_state" in db.tables, (
+                    "schedule_state not migrated"
+                )
+                current = db.schedule_state.get(name)
+                if current is None or current < last_enqueued:
+                    db.schedule_state[name] = last_enqueued
+                    self._rowcount = 1
+                else:
+                    self._rowcount = 0
             return
 
         raise AssertionError(f"unsupported SQL shape: {norm}")

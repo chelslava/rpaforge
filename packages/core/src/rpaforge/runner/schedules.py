@@ -51,6 +51,9 @@ _MISSED_RUN_POLICIES = ("skip", "catch_up")
 #: Safety bound for catch-up replays (protects against pathological crons).
 _MAX_CATCH_UP_OCCURRENCES = 10000
 
+#: Public alias shared with the server-side orchestrator scheduler (issue #925).
+MAX_CATCH_UP_OCCURRENCES = _MAX_CATCH_UP_OCCURRENCES
+
 
 class ScheduleConfigError(ValueError):
     """Raised for malformed schedules configuration files."""
@@ -153,6 +156,16 @@ def _parse_schedule_entry(entry: Any, label: str) -> ScheduleSpec:
         priority=priority,
         missed_run_policy=policy,
     )
+
+
+def parse_schedule_entry(entry: Any, label: str = "entry") -> ScheduleSpec:
+    """Validate one raw schedule mapping (public entry point, issue #925).
+
+    Shares the exact validation rules of :func:`load_schedules` so the
+    orchestrator control plane accepts/rejects specs identically to the
+    single-host daemon file loader.
+    """
+    return _parse_schedule_entry(entry, label)
 
 
 def load_schedules(path: Path | str) -> list[ScheduleSpec]:

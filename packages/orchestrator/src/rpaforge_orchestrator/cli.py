@@ -7,9 +7,11 @@ import logging
 import os
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from rpaforge.cli.run import RunExitCode
 from rpaforge.runner.logging import EventLogger
+from rpaforge.runner.schedules import ScheduleConfigError, load_schedules
 from rpaforge.runner.serve_security import TokenConfigError
 from rpaforge_orchestrator._version import __version__
 from rpaforge_orchestrator.app import (
@@ -20,7 +22,11 @@ from rpaforge_orchestrator.app import (
     serve,
 )
 from rpaforge_orchestrator.leader import DEFAULT_LEADER_LOCK_KEY
-from rpaforge_orchestrator.store import OrchestratorStorageError
+from rpaforge_orchestrator.schedules import DEFAULT_SCHEDULE_POLL_INTERVAL
+from rpaforge_orchestrator.store import (
+    OrchestratorControlPlane,
+    OrchestratorStorageError,
+)
 
 logger = logging.getLogger("rpaforge_orchestrator.cli")
 
@@ -104,6 +110,22 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--schedule-poll-interval",
+        type=float,
+        default=DEFAULT_SCHEDULE_POLL_INTERVAL,
+        help=(
+            "Seconds between leader schedule ticks (default: "
+            f"{DEFAULT_SCHEDULE_POLL_INTERVAL}; 0 disables the scheduler loop)"
+        ),
+    )
+    parser.add_argument(
+        "--schedules-file",
+        help=(
+            "Optional JSON array of schedule specs (each with a 'queue' key) "
+            "upserted into orchestrator_schedules on startup"
+        ),
+    )
+    parser.add_argument(
         "--log-level",
         default="INFO",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -119,6 +141,37 @@ def build_parser() -> argparse.ArgumentParser:
         "--version", action="version", version=f"%(prog)s {__version__}"
     )
     return parser
+
+
+def _seed_schedules(config: OrchestratorConfig, path: Path) -> int:
+    """Validate and upsert a JSON schedules file into Postgres on startup."""
+    import json
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ScheduleConfigError("schedules file must contain a JSON array")
+    specs = load_schedules(path)
+    cp = OrchestratorControlPlane(config.dsn)
+    for spec, entry in zip(specs, raw, strict=True):
+        queue_name = entry.get("queue") if isinstance(entry, dict) else None
+        if not isinstance(queue_name, str) or not queue_name.strip():
+            raise ScheduleConfigError(
+                f"schedule {spec.name!r}: 'queue' (target work queue) is required"
+            )
+        cp.upsert_schedule(
+            name=spec.name,
+            queue_name=queue_name.strip(),
+            spec={
+                "cron": spec.cron.expression,
+                "diagram_path": spec.diagram_path,
+                "variables": dict(spec.variables),
+                "priority": spec.priority,
+                "missed_run_policy": spec.missed_run_policy,
+                **({"reference": spec.reference} if spec.reference is not None else {}),
+            },
+        )
+    logger.info("Seeded %d schedules from %s", len(specs), path)
+    return len(specs)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -157,6 +210,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         leader_lock_key=args.leader_lock_key,
         leader_poll_interval=args.leader_poll_interval,
         runner_stale_after_sec=args.runner_stale_after_sec,
+        schedule_poll_interval=args.schedule_poll_interval,
         quiet=args.quiet,
         event_logger=EventLogger(ndjson=args.ndjson, quiet=args.quiet),
     )
@@ -166,12 +220,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return int(RunExitCode.CONFIGURATION_ERROR)
+    if config.schedule_poll_interval < 0:
+        print(
+            "orchestrator: --schedule-poll-interval must be >= 0",
+            file=sys.stderr,
+        )
+        return int(RunExitCode.CONFIGURATION_ERROR)
     try:
+        if args.schedules_file:
+            _seed_schedules(config, Path(args.schedules_file))
         return serve(config)
     except (
         OrchestratorStorageError,
         OrchestratorSecurityError,
+        ScheduleConfigError,
         TokenConfigError,
+        OSError,
         ValueError,
     ) as exc:
         print(f"orchestrator: configuration error: {exc}", file=sys.stderr)

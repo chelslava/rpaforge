@@ -327,6 +327,21 @@ def _daemon_command(args: argparse.Namespace) -> int:
             source=args.schedules,
             state=str(state_path),
         )
+        if (
+            getattr(args, "orchestrator", None)
+            or os.environ.get("RPAFORGE_ORCHESTRATOR_URL", "").strip()
+        ):
+            event_logger.emit(
+                "log_message",
+                level="WARNING",
+                message=(
+                    "daemon --schedules is deprecated for fleets when "
+                    "--orchestrator is set: every daemon fires its own local "
+                    "schedules (double-fire across N daemons). Move fleet "
+                    "schedules to the orchestrator (/orchestrator/v1/schedules); "
+                    "single-host --schedules without --orchestrator is unchanged."
+                ),
+            )
     listener = None
     if getattr(args, "pg_dsn", None):
         from rpaforge.queues.postgres_store import PostgresQueueListener

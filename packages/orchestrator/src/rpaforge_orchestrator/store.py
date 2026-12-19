@@ -108,6 +108,29 @@ class OrchestratorControlPlane:
                         ON orchestrator_runners (last_seen)
                         """
                     )
+                    # Server-side schedules (ADR-008 block 1, issue #925):
+                    # specs live in Postgres (no same-host file), cursors in
+                    # orchestrator_schedule_state claimed via atomic upsert.
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS orchestrator_schedules (
+                            name VARCHAR(128) PRIMARY KEY,
+                            queue_name VARCHAR(128) NOT NULL,
+                            spec TEXT NOT NULL,
+                            created_at TIMESTAMPTZ NOT NULL,
+                            updated_at TIMESTAMPTZ NOT NULL
+                        )
+                        """
+                    )
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS orchestrator_schedule_state (
+                            name VARCHAR(128) PRIMARY KEY,
+                            last_enqueued TIMESTAMPTZ NOT NULL,
+                            updated_at TIMESTAMPTZ NOT NULL
+                        )
+                        """
+                    )
                 conn.commit()
         except Exception as exc:
             if conn is not None and not isinstance(self.dsn_or_connection, str):
@@ -270,6 +293,139 @@ class OrchestratorControlPlane:
         """Aggregate ``{total, alive}`` runner counters for ``GET /metrics``."""
         report = self.list_runners(stale_after_sec=stale_after_sec, now=now)
         return {"total": report["total"], "alive": report["alive"]}
+
+    def upsert_schedule(
+        self,
+        *,
+        name: str,
+        queue_name: str,
+        spec: dict[str, Any],
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Insert or replace one server-side schedule spec."""
+        ts = now or datetime.now(timezone.utc)
+        rendered = json.dumps(spec, ensure_ascii=False, sort_keys=True)
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO orchestrator_schedules
+                        (name, queue_name, spec, created_at, updated_at)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON CONFLICT (name) DO UPDATE
+                    SET queue_name = EXCLUDED.queue_name,
+                        spec = EXCLUDED.spec,
+                        updated_at = EXCLUDED.updated_at
+                    """,
+                    (name, queue_name, rendered, ts, ts),
+                )
+            conn.commit()
+        return {
+            "name": name,
+            "queue": queue_name,
+            **spec,
+            "updated_at": ts.isoformat(),
+        }
+
+    def delete_schedule(self, name: str) -> bool:
+        """Delete one schedule spec; returns ``True`` when it existed."""
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM orchestrator_schedules WHERE name = %s", (name,)
+                )
+                removed = bool(cur.rowcount > 0)
+            conn.commit()
+        return removed
+
+    def list_schedules(self) -> list[dict[str, Any]]:
+        """All configured server-side schedules ordered by name."""
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT name, queue_name, spec, created_at, updated_at
+                    FROM orchestrator_schedules
+                    ORDER BY name ASC
+                    """
+                )
+                rows = cur.fetchall()
+            if isinstance(self.dsn_or_connection, str):
+                conn.rollback()
+        return [self._schedule_doc(row) for row in rows]
+
+    def schedule_count(self) -> int:
+        """Number of configured server-side schedules."""
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM orchestrator_schedules")
+                row = cur.fetchone()
+            if isinstance(self.dsn_or_connection, str):
+                conn.rollback()
+        return int(row[0]) if row else 0
+
+    def get_schedule_cursor(self, name: str) -> datetime | None:
+        """Last claimed window instant for ``name``, or ``None``."""
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT last_enqueued FROM orchestrator_schedule_state WHERE name = %s",
+                    (name,),
+                )
+                row = cur.fetchone()
+            if isinstance(self.dsn_or_connection, str):
+                conn.rollback()
+        if row is None:
+            return None
+        value = row[0]
+        if isinstance(value, datetime):
+            return (
+                value
+                if value.tzinfo is not None
+                else value.replace(tzinfo=timezone.utc)
+            )
+        return datetime.fromisoformat(str(value))
+
+    def claim_schedule_window(self, name: str, now: datetime) -> bool:
+        """Atomically claim ``(last_enqueued, now]`` for ``name``.
+
+        Single-statement upsert with a monotonic guard: two orchestrators
+        racing on the same schedule serialize on the primary key, and the
+        loser re-evaluates ``last_enqueued < EXCLUDED.last_enqueued`` against
+        the winner's committed cursor and gets ``rowcount == 0``.
+        """
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO orchestrator_schedule_state
+                        (name, last_enqueued, updated_at)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (name) DO UPDATE
+                    SET last_enqueued = EXCLUDED.last_enqueued,
+                        updated_at = EXCLUDED.updated_at
+                    WHERE orchestrator_schedule_state.last_enqueued < EXCLUDED.last_enqueued
+                    """,
+                    (name, now, now),
+                )
+                claimed = bool(cur.rowcount == 1)
+            if claimed:
+                conn.commit()
+            else:
+                conn.rollback()
+        return claimed
+
+    @staticmethod
+    def _schedule_doc(row: Any) -> dict[str, Any]:
+        name, queue_name, raw_spec, created_at, updated_at = row
+        spec = json.loads(raw_spec) if isinstance(raw_spec, str) else dict(raw_spec)
+        return {
+            "name": str(name),
+            "queue": str(queue_name),
+            **spec,
+            "created_at": _iso(created_at),
+            "updated_at": _iso(updated_at),
+        }
 
     @staticmethod
     def _runner_doc(
