@@ -113,33 +113,29 @@ export function createLogger(scope: string, options: LoggerOptions = {}): Logger
       if (!debugEnabled) return;
 
       const timestamp = new Date().toISOString();
-      const entry = addToBuffer({ timestamp, level: 'debug', scope, message, details });
+      addToBuffer({ timestamp, level: 'debug', scope, message, details });
       writeToConsole('log', scope, message, details);
-      void entry;
     },
 
     info: (message, details) => {
       const timestamp = new Date().toISOString();
-      const entry = addToBuffer({ timestamp, level: 'info', scope, message, details });
+      addToBuffer({ timestamp, level: 'info', scope, message, details });
       writeToConsole('info', scope, message, details);
       sendToMain('info', scope, message, details);
-      void entry;
     },
 
     warn: (message, details) => {
       const timestamp = new Date().toISOString();
-      const entry = addToBuffer({ timestamp, level: 'warn', scope, message, details });
+      addToBuffer({ timestamp, level: 'warn', scope, message, details });
       writeToConsole('warn', scope, message, details);
       sendToMain('warn', scope, message, details);
-      void entry;
     },
 
     error: (message, details) => {
       const timestamp = new Date().toISOString();
-      const entry = addToBuffer({ timestamp, level: 'error', scope, message, details });
+      addToBuffer({ timestamp, level: 'error', scope, message, details });
       writeToConsole('error', scope, message, details);
       sendToMain('error', scope, message, details);
-      void entry;
     },
   };
 }
