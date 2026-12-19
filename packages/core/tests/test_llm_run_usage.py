@@ -8,7 +8,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import httpx
 import pytest
 
 from rpaforge.bridge.events import ProcessFinishedEvent
@@ -25,6 +24,8 @@ from rpaforge.queues.sqlite_store import SQLiteQueueStore
 from rpaforge.runner.logging import EventLogger
 from rpaforge.runner.serve import ServeApp, ServeConfig
 from rpaforge.runner.supervisor import ProcessSupervisor
+
+httpx = pytest.importorskip("httpx")
 
 
 @pytest.fixture(autouse=True)
