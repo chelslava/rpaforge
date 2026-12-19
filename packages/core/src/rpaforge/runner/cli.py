@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import socket
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -20,8 +22,18 @@ from rpaforge.cli.run import (
 from rpaforge.config import ENV_POLICY, ENV_SERVE_TOKEN, get_runs_dir
 from rpaforge.core.policy import Policy, PolicyConfigError, load_policy_file
 from rpaforge.hitl.approval import ApprovalStatus, ApprovalStore
-from rpaforge.runner.daemon import RunnerDaemon, SQLiteEmbeddedQueue
+from rpaforge.observability import otel
+from rpaforge.runner.daemon import (
+    PostgresEmbeddedQueue,
+    RunnerDaemon,
+    SQLiteEmbeddedQueue,
+)
 from rpaforge.runner.logging import EventLogger
+from rpaforge.runner.orchestrator_client import (
+    DEFAULT_HEARTBEAT_INTERVAL,
+    OrchestratorHeartbeatConfig,
+    RunnerHeartbeat,
+)
 from rpaforge.runner.serve import ServeConfig, serve
 from rpaforge.runner.supervisor import ProcessSupervisor, SupervisorConfig
 from rpaforge.runner.validator import validate_source
@@ -183,6 +195,84 @@ def _build_queue_backend(
     return SQLiteEmbeddedQueue(db_path=db_path), warnings, None
 
 
+def _build_heartbeat(
+    args: argparse.Namespace,
+    backend: Any,
+    event_logger: EventLogger,
+) -> tuple[RunnerHeartbeat | None, str | None]:
+    """Build the opt-in orchestrator heartbeat for ``daemon`` (issue #924).
+
+    Uses its own ``--orchestrator-token`` / ``RPAFORGE_ORCHESTRATOR_TOKEN``
+    credential — never ``RPAFORGE_SERVE_TOKEN`` reuse. Without
+    ``--orchestrator`` returns ``(None, None)`` (zero behavior change).
+    """
+    url = (
+        getattr(args, "orchestrator", None)
+        or os.environ.get("RPAFORGE_ORCHESTRATOR_URL", "")
+    ).strip()
+    token = (
+        getattr(args, "orchestrator_token", None)
+        or os.environ.get("RPAFORGE_ORCHESTRATOR_TOKEN")
+        or None
+    )
+    interval = float(
+        getattr(args, "orchestrator_heartbeat_interval", DEFAULT_HEARTBEAT_INTERVAL)
+    )
+    if not url:
+        if token:
+            return (
+                None,
+                "--orchestrator-token requires --orchestrator (or RPAFORGE_ORCHESTRATOR_URL)",
+            )
+        return None, None
+    if interval <= 0:
+        return None, "--orchestrator-heartbeat-interval must be positive"
+
+    host = socket.gethostname()
+    queue_name = args.queue
+    concurrency = max(1, int(args.concurrency))
+    backend_name = (
+        "postgres" if isinstance(backend, PostgresEmbeddedQueue) else "sqlite"
+    )
+    runner_id = f"{host}:{queue_name}:{os.getpid()}"
+
+    def _payload() -> dict[str, Any]:
+        mcp_enabled = False
+        with contextlib.suppress(Exception):
+            from rpaforge.mcp.config import resolve_mcp_config_path
+
+            mcp_enabled = resolve_mcp_config_path(Path.cwd()) is not None
+        return {
+            "id": runner_id,
+            "host": host,
+            "queue": queue_name,
+            "version": __version__,
+            "capabilities": {
+                "backend": backend_name,
+                "otel": otel.is_enabled(),
+                "mcp": mcp_enabled,
+                "concurrency": concurrency,
+                "pid": os.getpid(),
+            },
+        }
+
+    heartbeat = RunnerHeartbeat(
+        OrchestratorHeartbeatConfig(
+            url=url,
+            token=token,
+            interval=interval,
+        ),
+        payload_factory=_payload,
+        logger=event_logger,
+    )
+    event_logger.emit(
+        "log_message",
+        level="INFO",
+        message=f"Orchestrator heartbeat enabled: {url} (queue={queue_name})",
+    )
+    return heartbeat, None
+
+
 def _daemon_command(args: argparse.Namespace) -> int:
     event_logger = EventLogger(ndjson=args.ndjson, quiet=args.quiet)
     supervisor_config = SupervisorConfig(
@@ -198,6 +288,14 @@ def _daemon_command(args: argparse.Namespace) -> int:
         return int(RunExitCode.CONFIGURATION_ERROR)
     for warning in backend_warnings:
         event_logger.emit("log_message", level="WARNING", message=warning)
+    heartbeat, heartbeat_error = _build_heartbeat(args, backend, event_logger)
+    if heartbeat_error is not None:
+        event_logger.emit(
+            "log_message",
+            level="ERROR",
+            message=f"Invalid orchestrator heartbeat configuration: {heartbeat_error}",
+        )
+        return int(RunExitCode.CONFIGURATION_ERROR)
     try:
         policy = _resolve_policy(args.policy)
     except (PolicyConfigError, OSError) as error:
@@ -249,6 +347,7 @@ def _daemon_command(args: argparse.Namespace) -> int:
         adaptive_backoff=args.adaptive_backoff,
         listener=listener,
         policy=policy,
+        heartbeat=heartbeat,
     )
     return daemon.run()
 
@@ -651,6 +750,22 @@ def create_parser() -> argparse.ArgumentParser:
         "--policy",
         help="Default permission policy manifest (JSON) for queue items without "
         "their own 'policy' payload entry (issue #844)",
+    )
+    daemon_parser.add_argument(
+        "--orchestrator",
+        help="Fleet orchestrator base URL for runner registration/heartbeat "
+        "(env: RPAFORGE_ORCHESTRATOR_URL; issue #924)",
+    )
+    daemon_parser.add_argument(
+        "--orchestrator-token",
+        help="Bearer token for orchestrator registration (trigger scope; "
+        "env: RPAFORGE_ORCHESTRATOR_TOKEN — separate from RPAFORGE_SERVE_TOKEN)",
+    )
+    daemon_parser.add_argument(
+        "--orchestrator-heartbeat-interval",
+        type=float,
+        default=DEFAULT_HEARTBEAT_INTERVAL,
+        help=f"Seconds between orchestrator heartbeats (default: {DEFAULT_HEARTBEAT_INTERVAL})",
     )
     daemon_parser.add_argument(
         "--ndjson", action="store_true", help="Stream daemon events in NDJSON"

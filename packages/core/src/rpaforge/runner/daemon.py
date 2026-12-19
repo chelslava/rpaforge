@@ -210,6 +210,7 @@ class RunnerDaemon:
         listener: Any | None = None,
         policy: Policy | None = None,
         logs_dir: Path | str | None = None,
+        heartbeat: Any | None = None,
     ) -> None:
         self.queue_name = queue_name
         self.backend = backend or SQLiteEmbeddedQueue()
@@ -247,6 +248,9 @@ class RunnerDaemon:
         #: resolves ``POST /runs/{id}/cancel`` requests against this map.
         self._active_supervisors: dict[str, ProcessSupervisor] = {}
         self._supervisors_lock = threading.Lock()
+        #: Optional :class:`rpaforge.runner.orchestrator_client.RunnerHeartbeat`
+        #: (issue #924); ``None`` keeps the daemon byte-identical to pre-#924.
+        self.heartbeat = heartbeat
 
     def wake(self) -> None:
         """Interrupt the idle sleep (listener callback for NOTIFY delivery)."""
@@ -288,6 +292,8 @@ class RunnerDaemon:
     def run(self) -> int:
         """Run the polling loop until stopped or max_tasks reached."""
         otel.configure_from_env()
+        if self.heartbeat is not None:
+            self.heartbeat.start()
         self.logger.emit(
             "daemon_started",
             queue=self.queue_name,
@@ -398,6 +404,9 @@ class RunnerDaemon:
                     self._empty_streak = 0
         finally:
             self._stop_event.set()
+            if self.heartbeat is not None:
+                with contextlib.suppress(Exception):
+                    self.heartbeat.stop()
             if cancel_thread is not None:
                 cancel_thread.join(timeout=2)
             if self.listener is not None:

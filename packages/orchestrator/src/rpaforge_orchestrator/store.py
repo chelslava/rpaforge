@@ -9,6 +9,7 @@ SQLite control-plane backend.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 from collections.abc import Iterator
 from datetime import datetime, timezone
@@ -86,6 +87,27 @@ class OrchestratorControlPlane:
                         )
                         """
                     )
+                    # Runner registry (ADR-008 block 2, issue #924). Column
+                    # order is positional for every reader below.
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS orchestrator_runners (
+                            id VARCHAR(128) PRIMARY KEY,
+                            host VARCHAR(256) NOT NULL,
+                            queue_name VARCHAR(128) NOT NULL,
+                            version VARCHAR(64) NOT NULL,
+                            capabilities TEXT NOT NULL,
+                            first_seen TIMESTAMPTZ NOT NULL,
+                            last_seen TIMESTAMPTZ NOT NULL
+                        )
+                        """
+                    )
+                    cur.execute(
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_orchestrator_runners_last_seen
+                        ON orchestrator_runners (last_seen)
+                        """
+                    )
                 conn.commit()
         except Exception as exc:
             if conn is not None and not isinstance(self.dsn_or_connection, str):
@@ -151,3 +173,153 @@ class OrchestratorControlPlane:
             "reachable": True,
             "meta_entries": int(row[0]) if row else 0,
         }
+
+    def register_runner(
+        self,
+        *,
+        runner_id: str,
+        host: str,
+        queue_name: str,
+        version: str,
+        capabilities: dict[str, Any],
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Upsert one daemon heartbeat, preserving ``first_seen`` on conflict."""
+        seen = now or datetime.now(timezone.utc)
+        rendered_caps = json.dumps(capabilities, ensure_ascii=False, sort_keys=True)
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO orchestrator_runners
+                        (id, host, queue_name, version, capabilities,
+                         first_seen, last_seen)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (id) DO UPDATE
+                    SET host = EXCLUDED.host,
+                        queue_name = EXCLUDED.queue_name,
+                        version = EXCLUDED.version,
+                        capabilities = EXCLUDED.capabilities,
+                        last_seen = EXCLUDED.last_seen
+                    """,
+                    (
+                        runner_id,
+                        host,
+                        queue_name,
+                        version,
+                        rendered_caps,
+                        seen,
+                        seen,
+                    ),
+                )
+                cur.execute(
+                    """
+                    SELECT id, host, queue_name, version, capabilities,
+                           first_seen, last_seen
+                    FROM orchestrator_runners
+                    WHERE id = %s
+                    """,
+                    (runner_id,),
+                )
+                row = cur.fetchone()
+            conn.commit()
+        assert row is not None
+        return self._runner_doc(row, now=seen, stale_after_sec=None)
+
+    def list_runners(
+        self,
+        *,
+        stale_after_sec: float = 90.0,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """List registered runners with SQL-computed liveness.
+
+        Liveness (``last_seen >= now - stale_after_sec``) and ``age_sec``
+        are computed against the database clock passed as ``now`` so driver
+        timezone settings cannot skew the staleness window.
+        """
+        current = now or datetime.now(timezone.utc)
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, host, queue_name, version, capabilities,
+                           first_seen, last_seen
+                    FROM orchestrator_runners
+                    ORDER BY last_seen DESC, id ASC
+                    """
+                )
+                rows = cur.fetchall()
+            if isinstance(self.dsn_or_connection, str):
+                conn.rollback()
+        runners = [
+            self._runner_doc(row, now=current, stale_after_sec=stale_after_sec)
+            for row in rows
+        ]
+        alive = sum(1 for r in runners if r["alive"])
+        return {
+            "stale_after_sec": stale_after_sec,
+            "total": len(runners),
+            "alive": alive,
+            "runners": runners,
+        }
+
+    def runner_counts(
+        self, *, stale_after_sec: float = 90.0, now: datetime | None = None
+    ) -> dict[str, int]:
+        """Aggregate ``{total, alive}`` runner counters for ``GET /metrics``."""
+        report = self.list_runners(stale_after_sec=stale_after_sec, now=now)
+        return {"total": report["total"], "alive": report["alive"]}
+
+    @staticmethod
+    def _runner_doc(
+        row: Any,
+        *,
+        now: datetime,
+        stale_after_sec: float | None,
+    ) -> dict[str, Any]:
+        (
+            runner_id,
+            host,
+            queue_name,
+            version,
+            raw_caps,
+            first_seen,
+            last_seen,
+        ) = row
+        caps: dict[str, Any] = {}
+        if isinstance(raw_caps, dict):
+            caps = raw_caps
+        elif raw_caps:
+            with contextlib.suppress(json.JSONDecodeError, TypeError):
+                parsed = json.loads(raw_caps)
+                if isinstance(parsed, dict):
+                    caps = parsed
+        aware_last = (
+            last_seen
+            if isinstance(last_seen, datetime) and last_seen.tzinfo is not None
+            else (
+                last_seen.replace(tzinfo=timezone.utc)
+                if isinstance(last_seen, datetime)
+                else now
+            )
+        )
+        age_sec = max(0.0, (now - aware_last).total_seconds())
+        alive = True if stale_after_sec is None else age_sec <= stale_after_sec
+        return {
+            "id": str(runner_id),
+            "host": str(host),
+            "queue": str(queue_name),
+            "version": str(version),
+            "capabilities": caps,
+            "first_seen": _iso(first_seen),
+            "last_seen": _iso(last_seen),
+            "age_sec": round(age_sec, 3),
+            "alive": alive,
+        }
+
+
+def _iso(value: Any) -> str:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)

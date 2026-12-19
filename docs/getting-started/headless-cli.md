@@ -375,3 +375,31 @@ rpaforge-orchestrator \
 curl -s http://127.0.0.1:8770/healthz
 curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8770/orchestrator/v1/status
 ```
+
+### Runner registration & fleet registry (issue #924)
+
+Daemons opt in to registration with `--orchestrator <url>` and a dedicated
+`trigger`-scoped credential (`--orchestrator-token` or
+`RPAFORGE_ORCHESTRATOR_TOKEN` — never `RPAFORGE_SERVE_TOKEN`). SQLite-backed
+daemons register over HTTP just like Postgres-backed ones; the registry lives
+only in PostgreSQL (`orchestrator_runners`).
+
+- The daemon sends an immediate `POST /orchestrator/v1/register` on startup
+  and refreshes `last_seen` every `--orchestrator-heartbeat-interval`
+  (default `30s`), reporting `host`, `queue`, `version`, and `capabilities`
+  (`backend`, `otel`, `mcp`, `concurrency`, `pid`). Heartbeat failures log a
+  warning and retry without stopping queue processing. Without
+  `--orchestrator` the daemon is unchanged.
+- `GET /orchestrator/v1/runners` (`read` scope) returns live runners
+  (`total`, `alive`, `runners[]`); entries whose `last_seen` exceeds
+  `--runner-stale-after-sec` (default `90s`) drop out unless
+  `?include_dead=1` is passed. `GET /metrics` exposes `runners.{total,alive}`.
+
+```bash
+rpaforge-runner daemon --queue jobs \
+  --orchestrator "http://127.0.0.1:8770" \
+  --orchestrator-token "$DAEMON_TRIGGER_TOKEN"
+
+curl -s -H "Authorization: Bearer $READ_TOKEN" \
+  http://127.0.0.1:8770/orchestrator/v1/runners
+```

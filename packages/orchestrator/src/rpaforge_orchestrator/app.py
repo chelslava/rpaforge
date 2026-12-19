@@ -19,13 +19,16 @@ import logging
 import math
 import ssl
 import time
-from dataclasses import dataclass
+import uuid
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from rpaforge.runner.logging import EventLogger
 from rpaforge.runner.serve_security import (
     SCOPE_READ,
+    SCOPE_TRIGGER,
     AuthRateLimiter,
     TokenRegistry,
 )
@@ -40,6 +43,12 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 #: Default listen port (serve uses 8765).
 DEFAULT_PORT = 8770
+
+#: Maximum accepted JSON body for ``POST /orchestrator/v1/register``.
+MAX_BODY_BYTES = 1_000_000
+
+#: Default runner staleness window in seconds (3 x 30s default heartbeat).
+DEFAULT_RUNNER_STALE_AFTER_SEC = 90.0
 
 
 class OrchestratorSecurityError(RuntimeError):
@@ -64,7 +73,9 @@ class OrchestratorConfig:
     auth_refill_per_minute: float = 5.0
     leader_lock_key: int = DEFAULT_LEADER_LOCK_KEY
     leader_poll_interval: float = 2.0
+    runner_stale_after_sec: float = DEFAULT_RUNNER_STALE_AFTER_SEC
     quiet: bool = False
+    event_logger: EventLogger | None = field(default=None, repr=False)
 
 
 class OrchestratorApp:
@@ -133,12 +144,110 @@ class OrchestratorApp:
                 "reachable": False,
                 "error": f"{exc.__class__.__name__}: {exc}",
             }
+        runners: dict[str, Any]
+        try:
+            runners = self.control_plane.runner_counts(
+                stale_after_sec=self.config.runner_stale_after_sec
+            )
+        except Exception as exc:  # noqa: BLE001 - metrics must still answer
+            logger.warning("Runner counts failed: %s", exc)
+            runners = {
+                "total": 0,
+                "alive": 0,
+                "error": f"{exc.__class__.__name__}: {exc}",
+            }
         return {
             "service": "rpaforge-orchestrator",
             "version": __version__,
             "control_plane": control_plane,
             "leader": self._leader_snapshot(),
+            "runners": runners,
         }
+
+    def register_runner(
+        self,
+        body: dict[str, Any],
+        authorization_header: str | None = None,
+        token_header: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """``POST /orchestrator/v1/register`` — daemon heartbeat upsert.
+
+        Requires ``trigger`` (or ``admin``) scope: a daemon token is a new
+        credential, never ``RPAFORGE_SERVE_TOKEN`` reuse (issue #924).
+        """
+        denied = self._authorize(SCOPE_TRIGGER, authorization_header, token_header)
+        if denied is not None:
+            return denied
+
+        host = body.get("host")
+        if not isinstance(host, str) or not host.strip() or len(host) > 256:
+            return 400, {
+                "error": "'host' (non-empty string, max 256 chars) is required"
+            }
+        queue_name = body.get("queue")
+        if (
+            not isinstance(queue_name, str)
+            or not queue_name.strip()
+            or len(queue_name) > 128
+        ):
+            return 400, {
+                "error": "'queue' (non-empty string, max 128 chars) is required"
+            }
+        runner_id = body.get("id")
+        if runner_id is None:
+            runner_id = uuid.uuid4().hex
+        elif (
+            not isinstance(runner_id, str)
+            or not runner_id.strip()
+            or len(runner_id) > 128
+        ):
+            return 400, {
+                "error": "'id' must be a non-empty string of at most 128 chars"
+            }
+        version = body.get("version", "")
+        if not isinstance(version, str) or len(version) > 64:
+            return 400, {"error": "'version' must be a string of at most 64 chars"}
+        capabilities = body.get("capabilities", {})
+        if not isinstance(capabilities, dict):
+            return 400, {"error": "'capabilities' must be a JSON object"}
+
+        runner = self.control_plane.register_runner(
+            runner_id=runner_id.strip(),
+            host=host.strip(),
+            queue_name=queue_name.strip(),
+            version=version,
+            capabilities=capabilities,
+        )
+        if self.config.event_logger is not None:
+            self.config.event_logger.emit(
+                "orchestrator_runner_registered",
+                runner_id=runner["id"],
+                host=runner["host"],
+                queue=runner["queue"],
+                version=runner["version"],
+            )
+        return 200, {"status": "ok", "runner": runner}
+
+    def runners_payload(
+        self,
+        include_dead: bool = False,
+        authorization_header: str | None = None,
+        token_header: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """``GET /orchestrator/v1/runners`` — read-scoped fleet registry.
+
+        Dead runners (``last_seen`` older than ``runner_stale_after_sec``)
+        drop out unless ``include_dead`` is requested.
+        """
+        denied = self._authorize(SCOPE_READ, authorization_header, token_header)
+        if denied is not None:
+            return denied
+        report = self.control_plane.list_runners(
+            stale_after_sec=self.config.runner_stale_after_sec
+        )
+        if not include_dead:
+            report["runners"] = [r for r in report["runners"] if r["alive"]]
+        return 200, report
 
     def status_payload(
         self,
@@ -239,6 +348,30 @@ def make_handler(app: OrchestratorApp) -> type[BaseHTTPRequestHandler]:
                     )
             return status, payload, {}
 
+        def _read_json_body(self) -> dict[str, Any] | None:
+            """Read and parse the JSON body, or ``None`` after replying 4xx/413."""
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"error": "invalid Content-Length"})
+                return None
+            if length < 0 or length > MAX_BODY_BYTES:
+                self._send_json(413, {"error": "request body too large"})
+                return None
+            raw = self.rfile.read(length) if length else b""
+            if not raw:
+                self._send_json(400, {"error": "empty request body"})
+                return None
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"error": f"invalid JSON body: {exc}"})
+                return None
+            if not isinstance(parsed, dict):
+                self._send_json(400, {"error": "request body must be a JSON object"})
+                return None
+            return parsed
+
         def _cross_origin_denied(self) -> bool:
             return bool(app.config.deny_cross_origin and self.headers.get("Origin"))
 
@@ -288,6 +421,54 @@ def make_handler(app: OrchestratorApp) -> type[BaseHTTPRequestHandler]:
                 )
                 self._send_json(status, payload)
                 return
+            if path == "/orchestrator/v1/runners":
+                query = self.path.split("?", 1)[1] if "?" in self.path else ""
+                params = dict(
+                    part.partition("=")[0:3:2] for part in query.split("&") if part
+                )
+                include_dead = params.get("include_dead", "").lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                )
+                status, payload = app.runners_payload(
+                    include_dead=include_dead,
+                    authorization_header=self.headers.get("Authorization"),
+                    token_header=self.headers.get("X-Auth-Token"),
+                )
+                self._send_json(status, payload)
+                return
+            self._send_json(404, {"error": f"unknown path {path}"})
+
+        def do_POST(self) -> None:  # noqa: N802 (stdlib naming)
+            path = self.path.split("?", 1)[0]
+            if self._cross_origin_denied():
+                self._send_json(403, {"error": "cross-origin requests are denied"})
+                return
+            if path in ("/healthz", "/metrics"):
+                self._send_json(405, {"error": "method not allowed"})
+                return
+            if path == "/orchestrator/v1/register":
+                denied = self._auth_error(SCOPE_TRIGGER)
+                if denied is not None:
+                    status, payload, headers = denied
+                    self._send_json(status, payload, headers)
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+                status, payload = app.register_runner(
+                    body,
+                    authorization_header=self.headers.get("Authorization"),
+                    token_header=self.headers.get("X-Auth-Token"),
+                )
+                self._send_json(status, payload)
+                return
+            denied = self._auth_error(SCOPE_READ)
+            if denied is not None:
+                status, payload, headers = denied
+                self._send_json(status, payload, headers)
+                return
             self._send_json(404, {"error": f"unknown path {path}"})
 
         def _method_not_allowed(self) -> None:
@@ -305,7 +486,6 @@ def make_handler(app: OrchestratorApp) -> type[BaseHTTPRequestHandler]:
                 return
             self._send_json(404, {"error": f"unknown path {path}"})
 
-        do_POST = _method_not_allowed
         do_PUT = _method_not_allowed
         do_DELETE = _method_not_allowed
         do_PATCH = _method_not_allowed

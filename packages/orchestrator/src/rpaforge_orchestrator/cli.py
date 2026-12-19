@@ -9,10 +9,12 @@ import sys
 from collections.abc import Sequence
 
 from rpaforge.cli.run import RunExitCode
+from rpaforge.runner.logging import EventLogger
 from rpaforge.runner.serve_security import TokenConfigError
 from rpaforge_orchestrator._version import __version__
 from rpaforge_orchestrator.app import (
     DEFAULT_PORT,
+    DEFAULT_RUNNER_STALE_AFTER_SEC,
     OrchestratorConfig,
     OrchestratorSecurityError,
     serve,
@@ -93,10 +95,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Seconds between leadership polls/keepalives (default: 2.0)",
     )
     parser.add_argument(
+        "--runner-stale-after-sec",
+        type=float,
+        default=DEFAULT_RUNNER_STALE_AFTER_SEC,
+        help=(
+            "Seconds without a heartbeat before a runner drops out of "
+            f"/orchestrator/v1/runners (default: {DEFAULT_RUNNER_STALE_AFTER_SEC})"
+        ),
+    )
+    parser.add_argument(
         "--log-level",
         default="INFO",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="Log verbosity (default: INFO)",
+    )
+    parser.add_argument(
+        "--ndjson", action="store_true", help="Stream orchestrator events in NDJSON"
     )
     parser.add_argument(
         "-q", "--quiet", action="store_true", help="Suppress the startup banner"
@@ -142,8 +156,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         deny_cross_origin=args.deny_cross_origin,
         leader_lock_key=args.leader_lock_key,
         leader_poll_interval=args.leader_poll_interval,
+        runner_stale_after_sec=args.runner_stale_after_sec,
         quiet=args.quiet,
+        event_logger=EventLogger(ndjson=args.ndjson, quiet=args.quiet),
     )
+    if config.runner_stale_after_sec <= 0:
+        print(
+            "orchestrator: --runner-stale-after-sec must be positive",
+            file=sys.stderr,
+        )
+        return int(RunExitCode.CONFIGURATION_ERROR)
     try:
         return serve(config)
     except (

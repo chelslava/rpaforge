@@ -23,6 +23,7 @@ class FakePgDatabase:
         self.lock = threading.Lock()
         self.tables: set[str] = set()
         self.meta: dict[str, tuple[str, Any]] = {}
+        self.runners: dict[str, dict[str, Any]] = {}
         self.advisory_locks: dict[int, int] = {}
         self.sessions: dict[int, FakePgConnection] = {}
         self._next_session = 0
@@ -100,7 +101,16 @@ class FakePgCursor:
         db = self._conn.db
 
         if norm.startswith("CREATE TABLE IF NOT EXISTS orchestrator_meta"):
-            db.tables.add("orchestrator_meta")
+            with db.lock:
+                db.tables.add("orchestrator_meta")
+            return
+
+        if norm.startswith("CREATE TABLE IF NOT EXISTS orchestrator_runners"):
+            with db.lock:
+                db.tables.add("orchestrator_runners")
+            return
+
+        if norm.startswith("CREATE INDEX IF NOT EXISTS idx_orchestrator_runners"):
             return
 
         if norm == "SELECT 1":
@@ -127,17 +137,71 @@ class FakePgCursor:
 
         if norm.startswith("INSERT INTO orchestrator_meta"):
             key, value, updated_at = args
-            assert "orchestrator_meta" in db.tables, "orchestrator_meta not migrated"
-            db.meta[key] = (value, updated_at)
+            with db.lock:
+                assert "orchestrator_meta" in db.tables, (
+                    "orchestrator_meta not migrated"
+                )
+                db.meta[key] = (value, updated_at)
             return
 
         if norm.startswith("SELECT value FROM orchestrator_meta WHERE key = %s"):
-            entry = db.meta.get(args[0])
+            with db.lock:
+                entry = db.meta.get(args[0])
             self._result = [(entry[0],)] if entry is not None else []
             return
 
         if norm == "SELECT COUNT(*) FROM orchestrator_meta":
-            self._result = [(len(db.meta),)]
+            with db.lock:
+                self._result = [(len(db.meta),)]
+            return
+
+        if norm.startswith("INSERT INTO orchestrator_runners"):
+            (
+                runner_id,
+                host,
+                queue_name,
+                version,
+                capabilities,
+                first_seen,
+                last_seen,
+            ) = args
+            with db.lock:
+                assert "orchestrator_runners" in db.tables, "runners not migrated"
+                existing = db.runners.get(runner_id)
+                db.runners[runner_id] = {
+                    "id": runner_id,
+                    "host": host,
+                    "queue_name": queue_name,
+                    "version": version,
+                    "capabilities": capabilities,
+                    "first_seen": (
+                        existing["first_seen"] if existing is not None else first_seen
+                    ),
+                    "last_seen": last_seen,
+                }
+            return
+
+        if norm.startswith("SELECT id, host, queue_name, version, capabilities"):
+            with db.lock:
+                rows = list(db.runners.values())
+            if "WHERE id = %s" in norm:
+                rows = [r for r in rows if r["id"] == args[0]]
+            else:
+                assert "ORDER BY last_seen DESC, id ASC" in norm
+                rows.sort(key=lambda r: r["id"])
+                rows.sort(key=lambda r: r["last_seen"], reverse=True)
+            self._result = [
+                (
+                    r["id"],
+                    r["host"],
+                    r["queue_name"],
+                    r["version"],
+                    r["capabilities"],
+                    r["first_seen"],
+                    r["last_seen"],
+                )
+                for r in rows
+            ]
             return
 
         raise AssertionError(f"unsupported SQL shape: {norm}")

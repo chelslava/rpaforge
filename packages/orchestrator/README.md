@@ -41,15 +41,41 @@ explicitly (bearer tokens would cross the wire in clear text).
 
 - `GET /healthz` — liveness probe (open for load balancers with a minimal
   body; `--require-auth-health` requires `read` scope for full details).
-- `GET /metrics` — leader-election and control-plane metrics (`read` scope
-  for details).
+- `GET /metrics` — leader-election, control-plane and runner counters
+  (`read` scope for details).
 - `GET /orchestrator/v1/status` — control-plane status (`read` scope).
+- `POST /orchestrator/v1/register` — daemon registration/heartbeat upsert
+  (`trigger` or `admin` scope). Body: `{"id", "host", "queue", "version",
+  "capabilities": {"backend", "otel", "mcp", ...}}`; preserves `first_seen`
+  and refreshes `last_seen`.
+- `GET /orchestrator/v1/runners` — fleet runner registry (`read` scope).
+  Runners whose `last_seen` is older than `--runner-stale-after-sec`
+  (default `90`) drop out unless `?include_dead=1` is passed.
 
 Tokens come from `--token` (`RPAFORGE_ORCHESTRATOR_TOKEN`) and/or
 `--token-file` with one `TOKEN[:SCOPE]` entry per line (`admin` | `trigger`
 | `read`; bare entries are `admin`), hot-reloaded on change.
 
+### Daemon registration
+
+Point any `rpaforge-runner daemon` (SQLite or Postgres queue) at the
+orchestrator with its own `trigger`-scoped token — never `RPAFORGE_SERVE_TOKEN`:
+
+```bash
+rpaforge-runner daemon --queue jobs --backend postgres \
+  --pg-dsn "postgresql://rpaforge:secret@db.internal:5432/rpaforge" \
+  --orchestrator "https://orch.internal:8770" \
+  --orchestrator-token "$DAEMON_TRIGGER_TOKEN"
+```
+
+Flags / env: `--orchestrator` (`RPAFORGE_ORCHESTRATOR_URL`),
+`--orchestrator-token` (`RPAFORGE_ORCHESTRATOR_TOKEN`), and
+`--orchestrator-heartbeat-interval` (default `30s`). Without `--orchestrator`
+the daemon behaves exactly as before; heartbeat failures log a warning and
+retry without interrupting queue processing.
+
 ### Environment variables
 
 - `RPAFORGE_ORCHESTRATOR_DSN` / `RPAFORGE_PG_DSN` — fallback for `--dsn`.
-- `RPAFORGE_ORCHESTRATOR_TOKEN` — fallback for `--token`.
+- `RPAFORGE_ORCHESTRATOR_TOKEN` — fallback for `--token` (and the daemon's
+  `--orchestrator-token`).
