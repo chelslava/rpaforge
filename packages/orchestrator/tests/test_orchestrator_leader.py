@@ -123,7 +123,9 @@ class TestBackgroundElection:
                     db.drop_session(sid)
                     break
             assert _wait_until(lambda: b.is_leader)
-            assert a.snapshot()["last_error"] is not None
+            # The follower can grab the freed lock before the old leader's
+            # next keepalive tick notices its dead session — wait for it.
+            assert _wait_until(lambda: a.snapshot()["last_error"] is not None)
             assert a.is_leader is False
 
             allow_reconnect.set()
