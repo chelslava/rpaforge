@@ -40,7 +40,12 @@ class TestTlsGate:
         with pytest.raises(OrchestratorSecurityError, match="non-loopback"):
             build_server(config, control_plane=OrchestratorControlPlane(db.connect()))
 
-    def test_allow_insecure_permits_non_loopback(self, db: FakePgDatabase) -> None:
+    def test_allow_insecure_permits_non_loopback(
+        self, db: FakePgDatabase, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # HTTPServer.server_bind() calls socket.getfqdn(host), which stalls
+        # ~70s on macOS runners without reverse DNS for 0.0.0.0.
+        monkeypatch.setattr("socket.getfqdn", lambda _host="": "localhost")
         config = OrchestratorConfig(
             host="0.0.0.0",
             port=0,

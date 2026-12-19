@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 
 import pytest
@@ -97,25 +98,40 @@ class TestBackgroundElection:
             b.stop()
 
     def test_failover_when_leader_session_drops(self, db: FakePgDatabase) -> None:
-        a = _candidate(db)
+        allow_reconnect = threading.Event()
+        allow_reconnect.set()
+        first_session = threading.Event()
+
+        def _gated_connect():
+            if not first_session.is_set():
+                first_session.set()
+                return db.connect()
+            allow_reconnect.wait(timeout=5.0)
+            return db.connect()
+
+        a = PgAdvisoryLeader(
+            connect=_gated_connect, poll_interval=0.04, reconnect_delay=0.04
+        )
         b = _candidate(db)
         a.start()
         b.start()
         try:
-            assert _wait_until(lambda: a.is_leader != b.is_leader)
-            leader, follower = (a, b) if a.is_leader else (b, a)
-            # Kill only the leader's current DB session (process crash/network drop).
+            assert _wait_until(lambda: a.is_leader and not b.is_leader)
             for sid in list(db.sessions):
                 if db.advisory_locks.get(DEFAULT_LEADER_LOCK_KEY) == sid:
+                    allow_reconnect.clear()
                     db.drop_session(sid)
                     break
-            assert _wait_until(lambda: follower.is_leader)
-            assert _wait_until(lambda: leader.snapshot()["last_error"] is not None)
-            # The crashed candidate reconnects as a follower — still one leader.
+            assert _wait_until(lambda: b.is_leader)
+            assert a.snapshot()["last_error"] is not None
+            assert a.is_leader is False
+
+            allow_reconnect.set()
             time.sleep(0.15)
             assert (a.is_leader, b.is_leader).count(True) == 1
-            assert follower.is_leader is True
+            assert b.is_leader is True
         finally:
+            allow_reconnect.set()
             a.stop()
             b.stop()
 
