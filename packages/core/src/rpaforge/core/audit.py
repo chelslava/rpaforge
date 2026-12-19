@@ -98,6 +98,8 @@ class RunRecord:
     steps: list[StepRecord] = field(default_factory=list)
     #: Structured permission-policy violations (issue #844), redacted.
     policy_violations: list[dict[str, Any]] = field(default_factory=list)
+    #: Aggregated LLM token/cost usage for the run (issue #905), if any.
+    llm_usage: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dict with nested step records.
@@ -106,22 +108,18 @@ class RunRecord:
         the value-based layer additionally sweeps the whole record so a
         registered secret value cannot survive in a top-level field.
         """
-        return cast(
-            "dict[str, Any]",
-            mask_secret_values(
-                {
-                    "run_id": self.run_id,
-                    "process_name": self.process_name,
-                    "started_at": self.started_at,
-                    "finished_at": self.finished_at,
-                    "status": self.status,
-                    "steps": [step.to_dict() for step in self.steps],
-                    "policy_violations": [
-                        redact_value(v) for v in self.policy_violations
-                    ],
-                }
-            ),
-        )
+        payload: dict[str, Any] = {
+            "run_id": self.run_id,
+            "process_name": self.process_name,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "status": self.status,
+            "steps": [step.to_dict() for step in self.steps],
+            "policy_violations": [redact_value(v) for v in self.policy_violations],
+        }
+        if self.llm_usage is not None:
+            payload["llm_usage"] = self.llm_usage
+        return cast("dict[str, Any]", mask_secret_values(payload))
 
     def save(self, runs_dir: Path) -> Path:
         """Save run record to JSON file. Returns path to saved file."""
@@ -149,3 +147,25 @@ class RunRecord:
         data["steps"] = steps
 
         return cls(**data)
+
+
+def attach_llm_usage_to_audit(
+    audit_path: Path | str | None, llm_usage: dict[str, Any]
+) -> None:
+    """Add the run's LLM usage summary to an already-saved audit JSON.
+
+    No-op when ``audit_path`` is missing, ``llm_usage`` has no LLM calls,
+    or the file cannot be read/written (auditing never fails the run).
+    """
+    if not audit_path or not llm_usage.get("llm_calls"):
+        return
+    path = Path(audit_path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        data["llm_usage"] = mask_secret_values(llm_usage)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, default=str)
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning(f"Failed to attach LLM usage to audit {path}: {exc}")

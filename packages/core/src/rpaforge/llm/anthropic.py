@@ -32,6 +32,13 @@ from rpaforge.llm._vision import (
     prepare_images,
     render_anthropic_blocks,
 )
+from rpaforge.llm.budget import (
+    DEFAULT_BUDGET,
+    LLMDailyBudget,
+    ensure_allowed,
+    record_spend,
+    resolve_budget_arg,
+)
 from rpaforge.llm.client import (
     DEFAULT_MAX_TOKENS,
     ImageInput,
@@ -43,6 +50,7 @@ from rpaforge.llm.client import (
     Message,
     RetryPolicy,
     TokenUsage,
+    attach_cost,
     load_httpx,
     log_usage,
     resolve_max_image_side,
@@ -50,6 +58,7 @@ from rpaforge.llm.client import (
     resolve_timeout_s,
 )
 from rpaforge.llm.tools import ToolCall, ToolSpec
+from rpaforge.observability import otel
 
 if TYPE_CHECKING:
     import httpx
@@ -90,6 +99,7 @@ class AnthropicClient:
         retry_policy: RetryPolicy | None = None,
         retry_sleep: Callable[[float], None] | None = None,
         cancel_token: CancellationToken | None = None,
+        budget: LLMDailyBudget | None = DEFAULT_BUDGET,
     ) -> None:
         """Configure the endpoint and the structured-output JSON schema.
 
@@ -121,6 +131,7 @@ class AnthropicClient:
         )
         self._retry_sleep = retry_sleep
         self._cancel_token = cancel_token
+        self._budget = resolve_budget_arg(budget)
         self._redact_filter = SecretRedactionFilter(api_key)
         if api_key:
             self._redact_filter.attach(logging.getLogger(__name__))
@@ -161,10 +172,30 @@ class AnthropicClient:
             tools=tools,
             tool_choice=tool_choice,
         )
+        ensure_allowed(self._budget, self._event_logger)
         started = time.monotonic()
-        response, attempts = self._send(payload)
+        with otel.llm_chat_span(
+            self._usage_provider, model, prompt_id, prompt_version
+        ) as llm_span:
+            otel.capture_llm_prompts(llm_span, messages, redact=self._safe)
+            response, attempts = self._send(payload)
+            result = self._parse(model, response, json_mode=json_mode)
+            result = attach_cost(result, provider=self._usage_provider, model=model)
+            otel.set_span_attributes(
+                llm_span,
+                {
+                    "gen_ai.response.model": result.model or model,
+                    "gen_ai.usage.input_tokens": (
+                        result.usage.prompt_tokens if result.usage else 0
+                    ),
+                    "gen_ai.usage.output_tokens": (
+                        result.usage.completion_tokens if result.usage else 0
+                    ),
+                },
+            )
+            otel.capture_llm_completion(llm_span, result.text, redact=self._safe)
         duration_ms = int((time.monotonic() - started) * 1000)
-        result = self._parse(model, response, json_mode=json_mode)
+        record_spend(self._budget, result.cost_usd)
         log_usage(
             self._event_logger,
             provider=self._usage_provider,
@@ -174,6 +205,7 @@ class AnthropicClient:
             attempts=attempts,
             prompt_id=prompt_id,
             prompt_version=prompt_version,
+            cost_usd=result.cost_usd,
         )
         return result
 
@@ -212,95 +244,118 @@ class AnthropicClient:
         )
         payload["stream"] = True
 
-        started = time.monotonic()
-        text_parts: list[str] = []
-        tool_input_parts: list[str] | None = None
-        truncated = False
-        prompt_tokens = 0
-        completion_tokens = 0
-        response_model = ""
-        url = f"{self._base_url}/v1/messages"
-        try:
-            with self._httpx.Client(
-                timeout=self._timeout, transport=self._transport
-            ) as client:
-                with client.stream(
-                    "POST", url, json=payload, headers=self._headers()
-                ) as response:
-                    self._raise_for_status(response)
-                    for _event, data in iter_sse_events(response):
-                        chunk = self._decode_event(data)
-                        kind = chunk.get("type")
-                        if kind == "message_start":
-                            message = chunk.get("message") or {}
-                            model_name = message.get("model")
-                            if isinstance(model_name, str) and model_name:
-                                response_model = model_name
-                            usage_data = message.get("usage") or {}
-                            prompt_tokens = int(usage_data.get("input_tokens", 0))
-                        elif kind == "content_block_start":
-                            block = chunk.get("content_block") or {}
-                            if block.get("type") == "tool_use":
-                                tool_input_parts = []
-                        elif kind == "content_block_delta":
-                            delta = chunk.get("delta") or {}
-                            delta_type = delta.get("type")
-                            if delta_type == "text_delta":
-                                piece = str(delta.get("text", ""))
-                                if piece:
-                                    text_parts.append(piece)
-                                    on_delta(piece)
-                            elif delta_type == "input_json_delta":
-                                piece = str(delta.get("partial_json", ""))
-                                if piece and tool_input_parts is not None:
-                                    tool_input_parts.append(piece)
-                                    on_delta(piece)
-                        elif kind == "message_delta":
-                            usage_data = chunk.get("usage") or {}
-                            completion_tokens = int(usage_data.get("output_tokens", 0))
-                            if (chunk.get("delta") or {}).get("stop_reason") == (
-                                "max_tokens"
-                            ):
-                                truncated = True
-                        elif kind == "message_stop":
-                            break
-        except self._httpx.TimeoutException as exc:
-            raise LLMConnectionError(
-                f"LLM request timed out after {self._timeout:g}s."
-            ) from exc
-        except self._httpx.TransportError as exc:
-            raise LLMConnectionError(
-                f"Could not reach LLM endpoint '{url}': {self._safe(str(exc))}"
-            ) from exc
+        ensure_allowed(self._budget, self._event_logger)
+        with otel.llm_chat_span(
+            self._usage_provider, model, prompt_id, prompt_version
+        ) as llm_span:
+            otel.capture_llm_prompts(llm_span, messages, redact=self._safe)
+            started = time.monotonic()
+            text_parts: list[str] = []
+            tool_input_parts: list[str] | None = None
+            truncated = False
+            prompt_tokens = 0
+            completion_tokens = 0
+            response_model = ""
+            url = f"{self._base_url}/v1/messages"
+            try:
+                with self._httpx.Client(
+                    timeout=self._timeout, transport=self._transport
+                ) as client:
+                    with client.stream(
+                        "POST", url, json=payload, headers=self._headers()
+                    ) as response:
+                        self._raise_for_status(response)
+                        for _event, data in iter_sse_events(response):
+                            chunk = self._decode_event(data)
+                            kind = chunk.get("type")
+                            if kind == "message_start":
+                                message = chunk.get("message") or {}
+                                model_name = message.get("model")
+                                if isinstance(model_name, str) and model_name:
+                                    response_model = model_name
+                                usage_data = message.get("usage") or {}
+                                prompt_tokens = int(usage_data.get("input_tokens", 0))
+                            elif kind == "content_block_start":
+                                block = chunk.get("content_block") or {}
+                                if block.get("type") == "tool_use":
+                                    tool_input_parts = []
+                            elif kind == "content_block_delta":
+                                delta = chunk.get("delta") or {}
+                                delta_type = delta.get("type")
+                                if delta_type == "text_delta":
+                                    piece = str(delta.get("text", ""))
+                                    if piece:
+                                        text_parts.append(piece)
+                                        on_delta(piece)
+                                elif delta_type == "input_json_delta":
+                                    piece = str(delta.get("partial_json", ""))
+                                    if piece and tool_input_parts is not None:
+                                        tool_input_parts.append(piece)
+                                        on_delta(piece)
+                            elif kind == "message_delta":
+                                usage_data = chunk.get("usage") or {}
+                                completion_tokens = int(
+                                    usage_data.get("output_tokens", 0)
+                                )
+                                if (chunk.get("delta") or {}).get("stop_reason") == (
+                                    "max_tokens"
+                                ):
+                                    truncated = True
+                            elif kind == "message_stop":
+                                break
+            except self._httpx.TimeoutException as exc:
+                raise LLMConnectionError(
+                    f"LLM request timed out after {self._timeout:g}s."
+                ) from exc
+            except self._httpx.TransportError as exc:
+                raise LLMConnectionError(
+                    f"Could not reach LLM endpoint '{url}': {self._safe(str(exc))}"
+                ) from exc
 
-        if json_mode:
-            if not tool_input_parts:
-                raise LLMResponseError(
-                    "Anthropic response contained no tool_use block."
-                )
-            text = "".join(tool_input_parts)
-        else:
-            text = "".join(text_parts)
-            if not text:
-                raise LLMResponseError("LLM response contained no text content.")
-        result = LLMResult(
-            text=text,
-            model=response_model or model,
-            usage=TokenUsage.from_parts(
-                prompt_tokens=prompt_tokens, completion_tokens=completion_tokens
-            ),
-            truncated=truncated,
-        )
-        log_usage(
-            self._event_logger,
-            provider=self._usage_provider,
-            model=model,
-            usage=result.usage,
-            duration_ms=int((time.monotonic() - started) * 1000),
-            prompt_id=prompt_id,
-            prompt_version=prompt_version,
-        )
-        return result
+            if json_mode:
+                if not tool_input_parts:
+                    raise LLMResponseError(
+                        "Anthropic response contained no tool_use block."
+                    )
+                text = "".join(tool_input_parts)
+            else:
+                text = "".join(text_parts)
+                if not text:
+                    raise LLMResponseError("LLM response contained no text content.")
+            result = LLMResult(
+                text=text,
+                model=response_model or model,
+                usage=TokenUsage.from_parts(
+                    prompt_tokens=prompt_tokens, completion_tokens=completion_tokens
+                ),
+                truncated=truncated,
+            )
+            result = attach_cost(result, provider=self._usage_provider, model=model)
+            otel.set_span_attributes(
+                llm_span,
+                {
+                    "gen_ai.response.model": result.model or model,
+                    "gen_ai.usage.input_tokens": (
+                        result.usage.prompt_tokens if result.usage else 0
+                    ),
+                    "gen_ai.usage.output_tokens": (
+                        result.usage.completion_tokens if result.usage else 0
+                    ),
+                },
+            )
+            otel.capture_llm_completion(llm_span, result.text, redact=self._safe)
+            record_spend(self._budget, result.cost_usd)
+            log_usage(
+                self._event_logger,
+                provider=self._usage_provider,
+                model=model,
+                usage=result.usage,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                prompt_id=prompt_id,
+                prompt_version=prompt_version,
+                cost_usd=result.cost_usd,
+            )
+            return result
 
     def _payload(
         self,

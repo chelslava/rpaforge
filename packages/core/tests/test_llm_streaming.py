@@ -333,6 +333,9 @@ class TestOpenAIStreaming:
                     "duration_ms": logger.events[0][1]["duration_ms"],
                     "attempts": 1,
                     "retry_count": 0,
+                    # issue #905: gpt-test falls back to the
+                    # openai-compatible pricing (0.15 in / 0.6 out per 1M).
+                    "cost_usd": round((2 * 0.15 + 3 * 0.6) / 1_000_000, 6),
                 },
             )
         ]

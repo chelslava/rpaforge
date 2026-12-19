@@ -238,13 +238,14 @@ export const useEngine = (): UseEngineResult => {
         useDebuggerStore.getState().setPaused(false);
         
         if (currentExecutionIdRef.current) {
-          const finishEvent = event as { status?: string; success?: boolean; error?: string; message?: string };
+          const finishEvent = event as { status?: string; success?: boolean; error?: string; message?: string; llmUsage?: import('../stores/executionHistoryStore').LlmRunUsage };
           const isFailed = finishEvent.status === 'fail' || finishEvent.success === false;
           const errorMessage = finishEvent.message || finishEvent.error;
           endExecution(
             currentExecutionIdRef.current,
             isFailed ? 'failed' : 'completed',
-            errorMessage
+            errorMessage,
+            finishEvent.llmUsage
           );
           currentExecutionIdRef.current = null;
           if (isFailed && errorMessage) {

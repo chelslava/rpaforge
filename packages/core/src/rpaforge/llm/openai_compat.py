@@ -31,6 +31,13 @@ from rpaforge.llm._vision import (
     prepare_images,
     render_openai_content,
 )
+from rpaforge.llm.budget import (
+    DEFAULT_BUDGET,
+    LLMDailyBudget,
+    ensure_allowed,
+    record_spend,
+    resolve_budget_arg,
+)
 from rpaforge.llm.client import (
     DEFAULT_MAX_TOKENS,
     ImageInput,
@@ -42,6 +49,7 @@ from rpaforge.llm.client import (
     Message,
     RetryPolicy,
     TokenUsage,
+    attach_cost,
     load_httpx,
     log_usage,
     resolve_max_image_side,
@@ -49,6 +57,7 @@ from rpaforge.llm.client import (
     resolve_timeout_s,
 )
 from rpaforge.llm.tools import ToolCall, ToolSpec
+from rpaforge.observability import otel
 
 if TYPE_CHECKING:
     import httpx
@@ -84,6 +93,7 @@ class OpenAICompatClient:
         retry_policy: RetryPolicy | None = None,
         retry_sleep: Callable[[float], None] | None = None,
         cancel_token: CancellationToken | None = None,
+        budget: LLMDailyBudget | None = DEFAULT_BUDGET,
     ) -> None:
         """Configure the endpoint.
 
@@ -114,6 +124,7 @@ class OpenAICompatClient:
         )
         self._retry_sleep = retry_sleep
         self._cancel_token = cancel_token
+        self._budget = resolve_budget_arg(budget)
         self._redact_filter = SecretRedactionFilter(api_key)
         if api_key:
             self._redact_filter.attach(logging.getLogger(__name__))
@@ -165,10 +176,30 @@ class OpenAICompatClient:
                 for spec in tools
             ]
             payload["tool_choice"] = tool_choice or "auto"
+        ensure_allowed(self._budget, self._event_logger)
         started = time.monotonic()
-        response, attempts = self._send(payload)
+        with otel.llm_chat_span(
+            self._usage_provider, model, prompt_id, prompt_version
+        ) as llm_span:
+            otel.capture_llm_prompts(llm_span, messages, redact=self._safe)
+            response, attempts = self._send(payload)
+            result = self._parse(model, response)
+            result = attach_cost(result, provider=self._usage_provider, model=model)
+            otel.set_span_attributes(
+                llm_span,
+                {
+                    "gen_ai.response.model": result.model or model,
+                    "gen_ai.usage.input_tokens": (
+                        result.usage.prompt_tokens if result.usage else 0
+                    ),
+                    "gen_ai.usage.output_tokens": (
+                        result.usage.completion_tokens if result.usage else 0
+                    ),
+                },
+            )
+            otel.capture_llm_completion(llm_span, result.text, redact=self._safe)
         duration_ms = int((time.monotonic() - started) * 1000)
-        result = self._parse(model, response)
+        record_spend(self._budget, result.cost_usd)
         log_usage(
             self._event_logger,
             provider=self._usage_provider,
@@ -178,6 +209,7 @@ class OpenAICompatClient:
             attempts=attempts,
             prompt_id=prompt_id,
             prompt_version=prompt_version,
+            cost_usd=result.cost_usd,
         )
         return result
 
@@ -215,63 +247,84 @@ class OpenAICompatClient:
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        started = time.monotonic()
-        text_parts: list[str] = []
-        truncated = False
-        usage = TokenUsage()
-        response_model = ""
-        url = f"{self._base_url}/chat/completions"
-        try:
-            with self._httpx.Client(
-                timeout=self._timeout, transport=self._transport
-            ) as client:
-                with client.stream(
-                    "POST", url, json=payload, headers=self._headers()
-                ) as response:
-                    self._raise_for_status(response)
-                    for _event, data in iter_sse_events(response):
-                        if data == DONE_SENTINEL:
-                            break
-                        chunk = self._decode_chunk(data)
-                        model_name = chunk.get("model")
-                        if isinstance(model_name, str) and model_name:
-                            response_model = model_name
-                        choices = chunk.get("choices") or []
-                        if choices:
-                            piece = (choices[0].get("delta") or {}).get("content")
-                            if piece:
-                                text_parts.append(str(piece))
-                                on_delta(str(piece))
-                            if choices[0].get("finish_reason") == "length":
-                                truncated = True
-                        usage = self._chunk_usage(chunk, usage)
-        except self._httpx.TimeoutException as exc:
-            raise LLMConnectionError(
-                f"LLM request timed out after {self._timeout:g}s."
-            ) from exc
-        except self._httpx.TransportError as exc:
-            raise LLMConnectionError(
-                f"Could not reach LLM endpoint '{url}': {self._safe(str(exc))}"
-            ) from exc
+        ensure_allowed(self._budget, self._event_logger)
+        with otel.llm_chat_span(
+            self._usage_provider, model, prompt_id, prompt_version
+        ) as llm_span:
+            otel.capture_llm_prompts(llm_span, messages, redact=self._safe)
+            started = time.monotonic()
+            text_parts: list[str] = []
+            truncated = False
+            usage = TokenUsage()
+            response_model = ""
+            url = f"{self._base_url}/chat/completions"
+            try:
+                with self._httpx.Client(
+                    timeout=self._timeout, transport=self._transport
+                ) as client:
+                    with client.stream(
+                        "POST", url, json=payload, headers=self._headers()
+                    ) as response:
+                        self._raise_for_status(response)
+                        for _event, data in iter_sse_events(response):
+                            if data == DONE_SENTINEL:
+                                break
+                            chunk = self._decode_chunk(data)
+                            model_name = chunk.get("model")
+                            if isinstance(model_name, str) and model_name:
+                                response_model = model_name
+                            choices = chunk.get("choices") or []
+                            if choices:
+                                piece = (choices[0].get("delta") or {}).get("content")
+                                if piece:
+                                    text_parts.append(str(piece))
+                                    on_delta(str(piece))
+                                if choices[0].get("finish_reason") == "length":
+                                    truncated = True
+                            usage = self._chunk_usage(chunk, usage)
+            except self._httpx.TimeoutException as exc:
+                raise LLMConnectionError(
+                    f"LLM request timed out after {self._timeout:g}s."
+                ) from exc
+            except self._httpx.TransportError as exc:
+                raise LLMConnectionError(
+                    f"Could not reach LLM endpoint '{url}': {self._safe(str(exc))}"
+                ) from exc
 
-        if not text_parts:
-            raise LLMResponseError("LLM response contained no message content.")
-        result = LLMResult(
-            text="".join(text_parts),
-            model=response_model or model,
-            usage=usage,
-            truncated=truncated,
-        )
-        log_usage(
-            self._event_logger,
-            provider=self._usage_provider,
-            model=model,
-            usage=result.usage,
-            duration_ms=int((time.monotonic() - started) * 1000),
-            prompt_id=prompt_id,
-            prompt_version=prompt_version,
-        )
-        return result
+            if not text_parts:
+                raise LLMResponseError("LLM response contained no message content.")
+            result = LLMResult(
+                text="".join(text_parts),
+                model=response_model or model,
+                usage=usage,
+                truncated=truncated,
+            )
+            result = attach_cost(result, provider=self._usage_provider, model=model)
+            otel.set_span_attributes(
+                llm_span,
+                {
+                    "gen_ai.response.model": result.model or model,
+                    "gen_ai.usage.input_tokens": (
+                        result.usage.prompt_tokens if result.usage else 0
+                    ),
+                    "gen_ai.usage.output_tokens": (
+                        result.usage.completion_tokens if result.usage else 0
+                    ),
+                },
+            )
+            otel.capture_llm_completion(llm_span, result.text, redact=self._safe)
+            record_spend(self._budget, result.cost_usd)
+            log_usage(
+                self._event_logger,
+                provider=self._usage_provider,
+                model=model,
+                usage=result.usage,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                prompt_id=prompt_id,
+                prompt_version=prompt_version,
+                cost_usd=result.cost_usd,
+            )
+            return result
 
     def _render_messages(
         self,

@@ -326,6 +326,7 @@ def setup_lifecycle_handlers(cls: type) -> None:
     async def _run_process_async(
         self, process_data: dict | str, sourcemap: dict | None
     ) -> None:
+        self._last_llm_usage = None
         try:
             loop = asyncio.get_event_loop()
             self._process_future = loop.run_in_executor(
@@ -344,6 +345,7 @@ def setup_lifecycle_handlers(cls: type) -> None:
                     status=status,
                     duration=duration,
                     message=result.message,
+                    llm_usage=self._last_llm_usage,
                 ).to_dict()
             )
             self._terminal_event_emitted = True
@@ -456,7 +458,23 @@ def setup_lifecycle_handlers(cls: type) -> None:
         self._setup_runner_callbacks()
         self._apply_pending_breakpoints()
 
-        return self._engine.run(process)
+        from rpaforge.core.audit import attach_llm_usage_to_audit
+        from rpaforge.llm.usage import LLMUsageAccumulator, set_default_event_logger
+        from rpaforge.observability import otel
+
+        usage_acc = LLMUsageAccumulator()
+        previous_llm_logger = set_default_event_logger(usage_acc)
+        try:
+            result = self._engine.run(process)
+        finally:
+            set_default_event_logger(previous_llm_logger)
+
+        summary = usage_acc.summary()
+        if summary["llm_calls"]:
+            self._last_llm_usage = summary
+            attach_llm_usage_to_audit(self._engine.last_audit_path, summary)
+            otel.record_run_llm_cost(process.name, summary["llm_cost_usd"])
+        return result
 
     def _handle_stop_process(self, _params: dict) -> dict[str, Any]:
         if not self._process_id:

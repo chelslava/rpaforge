@@ -48,6 +48,7 @@ class BridgeHandlers:
         self._lifecycle_lock = asyncio.Lock()
         self._pending_breakpoints: list[dict[str, Any]] = []
         self._current_run_id: str = ""
+        self._last_llm_usage: dict[str, Any] | None = None
 
         from . import (
             codegen,

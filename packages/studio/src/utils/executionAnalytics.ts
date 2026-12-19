@@ -9,6 +9,7 @@
 import type {
   ActivityExecutionRecord,
   ExecutionHistoryEntry,
+  LlmRunUsage,
 } from '../stores/executionHistoryStore';
 
 export type AnalyticsPeriod = 7 | 30 | 'all';
@@ -52,12 +53,36 @@ export interface FailureReason {
   count: number;
 }
 
+export interface LlmCostProcess {
+  processName: string;
+  calls: number;
+  tokens: number;
+  costUsd: number | null;
+}
+
+export interface LlmCostSummary {
+  totalCalls: number;
+  totalTokens: number;
+  totalCostUsd: number | null;
+  unknownRunCount: number;
+  byProcess: LlmCostProcess[];
+}
+
 export interface AnalyticsReport {
   kpis: AnalyticsKpis;
   trend: TrendPoint[];
   topFailing: ActivityFailure[];
   topSlow: ActivitySlowness[];
   failureReasons: FailureReason[];
+  llmCost: LlmCostSummary;
+}
+
+function sumLlmCost(usages: LlmRunUsage[]): number | null {
+  if (usages.length === 0 || usages.some((usage) => usage.llm_cost_usd === null)) {
+    return null;
+  }
+  const sum = usages.reduce((total, usage) => total + (usage.llm_cost_usd ?? 0), 0);
+  return Number(sum.toFixed(6));
 }
 
 export function median(values: number[]): number | null {
@@ -161,6 +186,33 @@ export function computeAnalytics(
     .sort((a, b) => b.count - a.count)
     .slice(0, 5);
 
+  const llmUsages = filtered
+    .map((entry) => entry.llmUsage)
+    .filter((usage): usage is LlmRunUsage => Boolean(usage && usage.llm_calls > 0));
+  const usagesByProcess = new Map<string, LlmRunUsage[]>();
+  for (const entry of filtered) {
+    if (!entry.llmUsage || entry.llmUsage.llm_calls === 0) continue;
+    const list = usagesByProcess.get(entry.processName) ?? [];
+    list.push(entry.llmUsage);
+    usagesByProcess.set(entry.processName, list);
+  }
+  const byProcess = [...usagesByProcess.entries()]
+    .map(([name, usages]) => ({
+      processName: name,
+      calls: usages.reduce((total, usage) => total + usage.llm_calls, 0),
+      tokens: usages.reduce((total, usage) => total + usage.total_tokens, 0),
+      costUsd: sumLlmCost(usages),
+    }))
+    .sort((a, b) => (b.costUsd ?? -1) - (a.costUsd ?? -1) || a.processName.localeCompare(b.processName));
+
+  const llmCost: LlmCostSummary = {
+    totalCalls: llmUsages.reduce((total, usage) => total + usage.llm_calls, 0),
+    totalTokens: llmUsages.reduce((total, usage) => total + usage.total_tokens, 0),
+    totalCostUsd: sumLlmCost(llmUsages),
+    unknownRunCount: llmUsages.filter((usage) => usage.llm_cost_usd === null).length,
+    byProcess,
+  };
+
   return {
     kpis: {
       totalRuns: filtered.length,
@@ -176,6 +228,7 @@ export function computeAnalytics(
     topFailing,
     topSlow,
     failureReasons,
+    llmCost,
   };
 }
 
@@ -198,8 +251,25 @@ export function analyticsToCsv(report: AnalyticsReport): string {
       ['median_duration_ms', report.kpis.medianDurationMs ?? ''],
       ['p95_duration_ms', report.kpis.p95DurationMs ?? ''],
       ['failures', report.kpis.failureCount],
+      ['llm_calls', report.llmCost.totalCalls],
+      ['llm_tokens', report.llmCost.totalTokens],
+      ['llm_cost_usd', report.llmCost.totalCostUsd ?? 'unknown'],
     ]),
   );
+
+  if (report.llmCost.byProcess.length > 0) {
+    sections.push(
+      toCsvRows(
+        ['llm_process', 'llm_calls', 'llm_tokens', 'cost_usd'],
+        report.llmCost.byProcess.map((p) => [
+          p.processName,
+          p.calls,
+          p.tokens,
+          p.costUsd ?? 'unknown',
+        ]),
+      ),
+    );
+  }
 
   sections.push(
     toCsvRows(

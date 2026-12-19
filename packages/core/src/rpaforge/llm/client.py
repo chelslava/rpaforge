@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType
 from typing import (
@@ -167,6 +167,11 @@ class LLMResult:
     request advertised ``tools=`` (issue #900); text-only responses and
     callers that never pass tools keep it empty, so the field is fully
     backward compatible.
+
+    ``cost_usd`` (issue #905) is the approximate list-price estimate for
+    this completion; ``None`` means the provider/model has no pricing
+    entry or the response carried no token usage — cost unknown, never
+    a fabricated number.
     """
 
     text: str
@@ -174,6 +179,7 @@ class LLMResult:
     usage: TokenUsage | None = None
     truncated: bool = False
     tool_calls: tuple[ToolCall, ...] = ()
+    cost_usd: float | None = None
 
 
 class LLMError(Exception):
@@ -302,6 +308,7 @@ def log_usage(
     attempts: int = 1,
     prompt_id: str | None = None,
     prompt_version: int | None = None,
+    cost_usd: float | None = None,
 ) -> None:
     """Emit a token-usage event through the runner NDJSON event logger.
 
@@ -313,7 +320,17 @@ def log_usage(
     ``prompt_id``/``prompt_version`` (issue #904) identify the prompt
     registry template behind the call and are included in the event only
     when set, so existing consumers never see the new fields unset.
+    ``cost_usd`` (issue #905) rides the same conditional pattern and is
+    omitted when the pricing table has no entry for the provider/model.
     """
+    from rpaforge.observability import otel
+
+    otel.record_llm_tokens(
+        provider,
+        model,
+        prompt_tokens=usage.prompt_tokens if usage else 0,
+        completion_tokens=usage.completion_tokens if usage else 0,
+    )
     if logger is None:
         return
     fields: dict[str, Any] = {
@@ -330,7 +347,20 @@ def log_usage(
         fields["prompt_id"] = prompt_id
     if prompt_version is not None:
         fields["prompt_version"] = prompt_version
+    if cost_usd is not None:
+        fields["cost_usd"] = cost_usd
     logger.emit(USAGE_EVENT, **fields)
+
+
+def attach_cost(result: LLMResult, *, provider: str, model: str) -> LLMResult:
+    """Return *result* with ``cost_usd`` attached from the pricing table.
+
+    ``cost_usd`` stays ``None`` for unknown provider/model combinations
+    or responses without token usage (issue #905).
+    """
+    from rpaforge.llm.pricing import estimate_cost_usd
+
+    return replace(result, cost_usd=estimate_cost_usd(provider, model, result.usage))
 
 
 def resolve_llm_config(

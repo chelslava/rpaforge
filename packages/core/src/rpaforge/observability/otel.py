@@ -60,6 +60,7 @@ _state: dict[str, Any] = {"enabled": False}
 #: Latest queue-depth observations (queue name -> pending count); read by the
 #: observable gauge callback registered in :func:`configure`.
 _queue_depths: dict[str, int] = {}
+_run_llm_costs: dict[str, float] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +214,16 @@ def configure(
         "rpaforge.serve.triggers",
         description="Accepted serve control-plane triggers",
     )
+    _state["llm_token_counter"] = otel_meter.create_counter(
+        "rpaforge.llm.tokens",
+        description="LLM prompt/completion tokens per provider and model",
+    )
+    otel_meter.create_observable_gauge(
+        "rpaforge.llm.run.cost",
+        description="Latest known per-process LLM cost in USD (known parts)",
+        unit="USD",
+        callbacks=[_observe_run_llm_cost],
+    )
     logger.info("OpenTelemetry instrumentation enabled")
     return True
 
@@ -224,6 +235,13 @@ def _observe_queue_depth(options: Any) -> Iterator[Any]:
         yield Observation(depth, {"rpaforge.queue": queue_name})
 
 
+def _observe_run_llm_cost(options: Any) -> Iterator[Any]:
+    from opentelemetry.metrics import Observation
+
+    for process_name, cost in list(_run_llm_costs.items()):
+        yield Observation(cost, {"rpaforge.process": process_name})
+
+
 # ---------------------------------------------------------------------------
 # Span helpers (no-op safe)
 # ---------------------------------------------------------------------------
@@ -233,6 +251,74 @@ def _set_attributes(span_obj: Any, attributes: dict[str, Any] | None) -> None:
     for key, value in (attributes or {}).items():
         if isinstance(value, (str, bool, int, float)) or value is None:
             span_obj.set_attribute(key, value)
+
+
+def set_span_attributes(span_obj: Any, attributes: dict[str, Any] | None) -> None:
+    """Public attribute setter for spans started by :func:`span` helpers."""
+    _set_attributes(span_obj, attributes)
+
+
+@contextmanager
+def llm_chat_span(
+    provider: str,
+    model: str,
+    prompt_id: str | None = None,
+    prompt_version: int | None = None,
+) -> Iterator[Any]:
+    """One LLM call span with GenAI semantic conventions (issue #905).
+
+    Attributes follow the OpenTelemetry ``gen_ai.*`` conventions:
+    ``gen_ai.system``, ``gen_ai.request.model``; callers add
+    ``gen_ai.response.model`` and ``gen_ai.usage.*`` via
+    :func:`set_span_attributes` once the response is available, plus
+    optional redacted prompt previews via :func:`capture_llm_prompts`.
+    Prompt/response capture is off by default (``RPAFORGE_OTEL_LLM_CAPTURE``).
+    """
+    attributes: dict[str, Any] = {
+        "gen_ai.system": provider,
+        "gen_ai.request.model": model,
+    }
+    if prompt_id:
+        attributes["rpaforge.prompt_id"] = prompt_id
+    if prompt_version is not None:
+        attributes["rpaforge.prompt_version"] = prompt_version
+    with span(f"chat {model or provider}", attributes) as span_obj:
+        yield span_obj
+
+
+def _llm_capture_enabled() -> bool:
+    return os.environ.get(config.ENV_OTEL_LLM_CAPTURE, "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+_CAPTURE_MAX_CHARS = 256
+_CAPTURE_MAX_MESSAGES = 10
+
+
+def capture_llm_prompts(span_obj: Any, messages: Any, redact: Any = None) -> None:
+    """Attach redacted prompt previews when capture is enabled (opt-in)."""
+    if not is_enabled() or not _llm_capture_enabled():
+        return
+    for index, message in enumerate(list(messages)[:_CAPTURE_MAX_MESSAGES]):
+        content = str(message.get("content", "")) if isinstance(message, dict) else ""
+        if redact is not None:
+            content = redact(content)
+        span_obj.set_attribute(
+            f"gen_ai.prompt.{index}.content", content[:_CAPTURE_MAX_CHARS]
+        )
+
+
+def capture_llm_completion(span_obj: Any, text: str, redact: Any = None) -> None:
+    """Attach the redacted completion preview when capture is enabled."""
+    if not is_enabled() or not _llm_capture_enabled() or not text:
+        return
+    if redact is not None:
+        text = redact(text)
+    span_obj.set_attribute("gen_ai.completion.0.content", text[:_CAPTURE_MAX_CHARS])
 
 
 @contextmanager
@@ -400,3 +486,27 @@ def record_serve_trigger(queue_name: str, accepted: bool = True) -> None:
 def record_queue_depth(queue_name: str, depth: int) -> None:
     """Publish the latest pending-item count for ``queue_name``."""
     _queue_depths[queue_name] = int(depth)
+
+
+def record_run_llm_cost(process_name: str, cost_usd: float | None) -> None:
+    """Publish the latest known per-process LLM cost (gauge source)."""
+    if cost_usd is None:
+        return
+    _run_llm_costs[process_name] = float(cost_usd)
+
+
+def record_llm_tokens(
+    provider: str,
+    model: str,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+) -> None:
+    """Count LLM tokens on ``rpaforge.llm.tokens`` (no-op when disabled)."""
+    counter = _state.get("llm_token_counter")
+    if counter is None:
+        return
+    attributes = {"gen_ai.system": provider, "gen_ai.request.model": model}
+    if prompt_tokens:
+        counter.add(prompt_tokens, {**attributes, "type": "input"})
+    if completion_tokens:
+        counter.add(completion_tokens, {**attributes, "type": "output"})

@@ -64,3 +64,4 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "rpaforge.prompts" = ["templates/*.json"]
+"rpaforge.llm" = ["pricing_table.json"]

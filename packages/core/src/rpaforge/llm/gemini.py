@@ -28,6 +28,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from rpaforge.llm.budget import DEFAULT_BUDGET, LLMDailyBudget
 from rpaforge.llm.client import RetryPolicy
 from rpaforge.llm.openai_compat import OpenAICompatClient
 
@@ -61,6 +62,7 @@ class GeminiClient(OpenAICompatClient):
         retry_policy: RetryPolicy | None = None,
         retry_sleep: Callable[[float], None] | None = None,
         cancel_token: CancellationToken | None = None,
+        budget: LLMDailyBudget | None = DEFAULT_BUDGET,
     ) -> None:
         """Configure the endpoint; see :class:`OpenAICompatClient`.
 
@@ -79,4 +81,5 @@ class GeminiClient(OpenAICompatClient):
             retry_policy=retry_policy,
             retry_sleep=retry_sleep,
             cancel_token=cancel_token,
+            budget=budget,
         )

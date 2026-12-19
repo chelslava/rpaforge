@@ -12,6 +12,10 @@ type PeriodLabel = '7' | '30' | 'all';
 
 const PERIODS: PeriodLabel[] = ['7', '30', 'all'];
 
+function formatUsd(value: number | null, unknownLabel: string): string {
+  return value === null ? unknownLabel : `$${value.toFixed(4)}`;
+}
+
 function Sparkline({
   values,
   failedFlags,
@@ -192,7 +196,7 @@ export default function ExecutionAnalyticsDialog({ open, onClose }: ExecutionAna
             </p>
 
             <div
-              className="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-4"
+              className="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-5"
               aria-live="polite"
               data-testid="analytics-kpis"
             >
@@ -209,6 +213,13 @@ export default function ExecutionAnalyticsDialog({ open, onClose }: ExecutionAna
                 {
                   label: t('analytics.kpi.p95Duration'),
                   value: kpi.p95DurationMs !== null ? `${Math.round(kpi.p95DurationMs)} ms` : '—',
+                },
+                {
+                  label: t('analytics.kpi.llmCost'),
+                  value:
+                    report.llmCost.totalCalls > 0
+                      ? formatUsd(report.llmCost.totalCostUsd, t('analytics.llmCost.unknown'))
+                      : '—',
                 },
               ].map((card) => (
                 <div key={card.label} className="rounded bg-ui-surface-muted p-3">
@@ -230,6 +241,51 @@ export default function ExecutionAnalyticsDialog({ open, onClose }: ExecutionAna
                 {t('analytics.trendLegend')}
               </div>
             </div>
+
+            {report.llmCost.totalCalls > 0 && (
+              <div className="mb-4 rounded bg-ui-surface-muted p-3">
+                <div className="mb-1 flex flex-wrap items-baseline justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-ui-text">
+                    {t('analytics.llmCost.title')}
+                  </h3>
+                  <span className="text-[11px] text-ui-text-muted">
+                    {t('analytics.llmCost.summary', {
+                      calls: report.llmCost.totalCalls,
+                      tokens: report.llmCost.totalTokens,
+                    })}
+                  </span>
+                </div>
+                {report.llmCost.unknownRunCount > 0 && (
+                  <p className="mb-2 text-[11px] text-amber-500" role="note">
+                    {t('analytics.llmCost.unknownHint', {
+                      count: report.llmCost.unknownRunCount,
+                    })}
+                  </p>
+                )}
+                <table className="w-full text-xs" data-testid="analytics-llm-cost">
+                  <thead>
+                    <tr className="text-left text-ui-text-muted">
+                      <th className="pr-2">{t('analytics.col.process')}</th>
+                      <th className="pr-2">{t('analytics.col.calls')}</th>
+                      <th className="pr-2">{t('analytics.col.tokens')}</th>
+                      <th>{t('analytics.col.cost')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {report.llmCost.byProcess.map((row) => (
+                      <tr key={row.processName} className="border-t border-ui-border">
+                        <td className="pr-2 py-1 font-mono">{row.processName}</td>
+                        <td className="pr-2 py-1">{row.calls}</td>
+                        <td className="pr-2 py-1">{row.tokens}</td>
+                        <td className="py-1">
+                          {formatUsd(row.costUsd, t('analytics.llmCost.unknown'))}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
 
             <div className="grid gap-4 sm:grid-cols-2">
               <div>

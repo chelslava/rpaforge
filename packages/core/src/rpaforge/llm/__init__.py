@@ -46,6 +46,12 @@ from rpaforge.llm._redact import (
 )
 from rpaforge.llm._vision import PreparedImage
 from rpaforge.llm.anthropic import AnthropicClient
+from rpaforge.llm.budget import (
+    BUDGET_EVENT,
+    LLMBudgetExceeded,
+    LLMDailyBudget,
+    resolve_budget,
+)
 from rpaforge.llm.client import (
     DEFAULT_LLM_MAX_ATTEMPTS,
     DEFAULT_LLM_RETRY_BUDGET_S,
@@ -71,6 +77,7 @@ from rpaforge.llm.client import (
     RetryPolicy,
     TokenUsage,
     UsageEventLogger,
+    attach_cost,
     load_httpx,
     log_usage,
     resolve_llm_config,
@@ -93,7 +100,13 @@ from rpaforge.llm.embeddings import (
 )
 from rpaforge.llm.gemini import GEMINI_DEFAULT_BASE_URL, GeminiClient
 from rpaforge.llm.openai_compat import OpenAICompatClient
+from rpaforge.llm.pricing import estimate_cost_usd, price_for
 from rpaforge.llm.tools import ToolCall, ToolSpec, ToolValidationError
+from rpaforge.llm.usage import (
+    LLMUsageAccumulator,
+    get_default_event_logger,
+    set_default_event_logger,
+)
 
 __all__ = [
     "DEFAULT_EMBEDDING_DIM",
@@ -127,9 +140,13 @@ __all__ = [
     "LLMClient",
     "LLMConfig",
     "LLMConnectionError",
+    "BUDGET_EVENT",
+    "LLMBudgetExceeded",
+    "LLMDailyBudget",
     "LLMError",
     "LLMResponseError",
     "LLMResult",
+    "LLMUsageAccumulator",
     "Message",
     "OpenAICompatClient",
     "PreparedImage",
@@ -137,9 +154,13 @@ __all__ = [
     "SecretRedactionFilter",
     "TokenUsage",
     "UsageEventLogger",
+    "attach_cost",
     "create_client",
+    "estimate_cost_usd",
+    "get_default_event_logger",
     "load_httpx",
     "log_usage",
+    "price_for",
     "redact_secrets",
     "resolve_embedder",
     "resolve_llm_config",
@@ -149,6 +170,7 @@ __all__ = [
     "resolve_retry_policy",
     "resolve_timeout_s",
     "resolve_vision_model",
+    "set_default_event_logger",
 ]
 
 
@@ -174,6 +196,9 @@ def create_client(config: LLMConfig | None = None, **kwargs: Any) -> LLMClient:
     kwargs.setdefault("timeout", resolved.timeout_s)
     kwargs.setdefault("max_attempts", resolved.max_attempts)
     kwargs.setdefault("retry_budget_s", resolved.retry_budget_s)
+    kwargs.setdefault("budget", resolve_budget())
+    if kwargs.get("event_logger") is None:
+        kwargs["event_logger"] = get_default_event_logger()
     if resolved.provider == "anthropic":
         return AnthropicClient(base_url=base_url, api_key=resolved.api_key, **kwargs)
     if resolved.provider == "gemini":

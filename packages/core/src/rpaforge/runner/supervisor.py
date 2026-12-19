@@ -21,6 +21,7 @@ from rpaforge.cli.run import (
     RunValidationError,
     apply_overrides,
 )
+from rpaforge.core.audit import attach_llm_usage_to_audit
 from rpaforge.core.diagram_converter import DiagramConverter
 from rpaforge.core.execution import (
     ActivityCall,
@@ -30,6 +31,7 @@ from rpaforge.core.policy import Policy
 from rpaforge.core.runner import StudioEngine
 from rpaforge.core.validator import ValidationError as DiagramValidationError
 from rpaforge.hitl.suspend import EVENT_APPROVAL_REQUESTED, EVENT_APPROVAL_RESOLVED
+from rpaforge.llm.usage import LLMUsageAccumulator, set_default_event_logger
 from rpaforge.observability import otel
 from rpaforge.runner.logging import EventLogger, TeeEventLogger
 
@@ -407,9 +409,12 @@ class ProcessSupervisor:
             run_id=engine.last_run_id or "pending",
         )
 
+        usage_acc = LLMUsageAccumulator(inner=self.logger)
+        previous_llm_logger = set_default_event_logger(usage_acc)
         try:
             result = engine.run(process)
         finally:
+            set_default_event_logger(previous_llm_logger)
             otel_sweep()
             if timer:
                 timer.cancel()
@@ -421,7 +426,7 @@ class ProcessSupervisor:
 
         elapsed_ms = int((time.time() - start_time) * 1000)
         audit_path = engine.last_audit_path
-        payload = {
+        payload: dict[str, Any] = {
             "status": result.status.value.lower(),
             "process": process.name,
             "run_id": engine.last_run_id,
@@ -429,6 +434,11 @@ class ProcessSupervisor:
             "elapsed_ms": result.elapsed_ms if result.elapsed_ms else elapsed_ms,
             "message": result.message,
         }
+        llm_summary = usage_acc.summary()
+        if llm_summary["llm_calls"]:
+            payload["llm_usage"] = llm_summary
+            otel.record_run_llm_cost(process.name, llm_summary["llm_cost_usd"])
+            attach_llm_usage_to_audit(audit_path, llm_summary)
 
         if self._resource_killed.is_set():
             payload["status"] = "resource_limit_exceeded"

@@ -1,0 +1,26 @@
+{
+  "comment": "Approximate public list prices, USD per 1M tokens (issue #905). Model entries are lowercase substrings matched against the requested model name in file order (first match wins - keep more specific patterns first). Unknown provider+model combinations yield an unknown cost (None), never a fabricated number. Update this file with a release when prices change; the Studio panel keeps its own copy of the same numbers for renderer-side estimates.",
+  "providers": {
+    "openai": {"input_per_million": 0.15, "output_per_million": 0.6},
+    "openai-compatible": {"input_per_million": 0.15, "output_per_million": 0.6},
+    "ollama": {"input_per_million": 0.0, "output_per_million": 0.0},
+    "vllm": {"input_per_million": 0.0, "output_per_million": 0.0},
+    "anthropic": {"input_per_million": 3.0, "output_per_million": 15.0},
+    "gemini": {"input_per_million": 0.3, "output_per_million": 2.5},
+    "groq": {"input_per_million": 0.59, "output_per_million": 0.79},
+    "openrouter": {"input_per_million": 0.15, "output_per_million": 0.6},
+    "mistral": {"input_per_million": 0.1, "output_per_million": 0.3},
+    "nvidia-nim": {"input_per_million": 0.8, "output_per_million": 0.8}
+  },
+  "models": [
+    {"match": "gpt-4o-mini", "input_per_million": 0.15, "output_per_million": 0.6},
+    {"match": "gpt-4o", "input_per_million": 2.5, "output_per_million": 10.0},
+    {"match": "claude-3-5", "input_per_million": 3.0, "output_per_million": 15.0},
+    {"match": "claude-sonnet", "input_per_million": 3.0, "output_per_million": 15.0},
+    {"match": "gpt-", "input_per_million": 0.15, "output_per_million": 0.6},
+    {"match": "claude-", "input_per_million": 3.0, "output_per_million": 15.0},
+    {"match": "gemini-", "input_per_million": 0.3, "output_per_million": 2.5},
+    {"match": "llama-", "input_per_million": 0.59, "output_per_million": 0.79},
+    {"match": "mistral-", "input_per_million": 0.1, "output_per_million": 0.3}
+  ]
+}

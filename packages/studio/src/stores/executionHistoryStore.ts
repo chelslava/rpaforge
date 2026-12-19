@@ -2,6 +2,15 @@ import { create } from 'zustand';
 
 export type ExecutionStatus = 'running' | 'completed' | 'failed' | 'stopped';
 
+export interface LlmRunUsage {
+  llm_calls: number;
+  total_tokens: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  llm_cost_usd: number | null;
+  llm_cost_unknown_models: string[];
+}
+
 export interface ExecutionHistoryEntry {
   id: string;
   processName: string;
@@ -11,6 +20,7 @@ export interface ExecutionHistoryEntry {
   duration: number | null;
   activitiesExecuted: number;
   errorMessage?: string;
+  llmUsage?: LlmRunUsage;
 }
 
 export interface ActivityExecutionRecord {
@@ -34,7 +44,7 @@ interface ExecutionHistoryState {
   maxHistorySize: number;
 
   startExecution: (processName: string) => string;
-  endExecution: (id: string, status: ExecutionStatus, errorMessage?: string) => void;
+  endExecution: (id: string, status: ExecutionStatus, errorMessage?: string, llmUsage?: LlmRunUsage) => void;
   
   recordActivityStart: (executionId: string, activityName: string, nodeName: string, nodeId: string) => string;
   recordActivityEnd: (recordId: string, status: 'success' | 'failed' | 'skipped', output?: unknown, error?: string) => void;
@@ -76,7 +86,7 @@ export const useExecutionHistoryStore = create<ExecutionHistoryState>((set, get)
     return id;
   },
 
-  endExecution: (id, status, errorMessage) => {
+  endExecution: (id, status, errorMessage, llmUsage) => {
     const now = new Date();
 
     set((state) => {
@@ -90,6 +100,7 @@ export const useExecutionHistoryStore = create<ExecutionHistoryState>((set, get)
           status,
           duration,
           errorMessage,
+          ...(llmUsage ? { llmUsage } : {}),
         };
       });
 

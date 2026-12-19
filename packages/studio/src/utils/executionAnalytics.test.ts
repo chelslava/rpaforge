@@ -141,6 +141,90 @@ describe('computeAnalytics', () => {
     });
     expect(report.trend).toEqual([]);
     expect(report.topFailing).toEqual([]);
+    expect(report.llmCost).toEqual({
+      totalCalls: 0,
+      totalTokens: 0,
+      totalCostUsd: null,
+      unknownRunCount: 0,
+      byProcess: [],
+    });
+  });
+
+  test('aggregates LLM tokens and cost by process, keeping unknown cost null', () => {
+    const llmRuns = [
+      entry({
+        id: 'l1',
+        processName: 'Invoices',
+        llmUsage: {
+          llm_calls: 2,
+          total_tokens: 1000,
+          prompt_tokens: 700,
+          completion_tokens: 300,
+          llm_cost_usd: 0.0125,
+          llm_cost_unknown_models: [],
+        },
+      }),
+      entry({
+        id: 'l2',
+        processName: 'Backup',
+        llmUsage: {
+          llm_calls: 1,
+          total_tokens: 400,
+          prompt_tokens: 300,
+          completion_tokens: 100,
+          llm_cost_usd: null,
+          llm_cost_unknown_models: ['custom/mystery'],
+        },
+      }),
+      entry({ id: 'l3', processName: 'Invoices', llmUsage: undefined }),
+    ];
+    const report = computeAnalytics(llmRuns, [], { period: 'all', now: NOW });
+    expect(report.llmCost.totalCalls).toBe(3);
+    expect(report.llmCost.totalTokens).toBe(1400);
+    expect(report.llmCost.totalCostUsd).toBeNull();
+    expect(report.llmCost.unknownRunCount).toBe(1);
+    expect(report.llmCost.byProcess).toEqual([
+      { processName: 'Invoices', calls: 2, tokens: 1000, costUsd: 0.0125 },
+      { processName: 'Backup', calls: 1, tokens: 400, costUsd: null },
+    ]);
+
+    const csv = analyticsToCsv(report);
+    expect(csv).toContain('llm_calls,3');
+    expect(csv).toContain('llm_cost_usd,unknown');
+    expect(csv).toContain('llm_process,llm_calls,llm_tokens,cost_usd');
+    expect(csv).toContain('Backup,1,400,unknown');
+  });
+
+  test('sums known LLM cost across runs when every model is priced', () => {
+    const report = computeAnalytics(
+      [
+        entry({
+          id: 'k1',
+          llmUsage: {
+            llm_calls: 1,
+            total_tokens: 100,
+            prompt_tokens: 60,
+            completion_tokens: 40,
+            llm_cost_usd: 0.002,
+            llm_cost_unknown_models: [],
+          },
+        }),
+        entry({
+          id: 'k2',
+          llmUsage: {
+            llm_calls: 1,
+            total_tokens: 50,
+            prompt_tokens: 30,
+            completion_tokens: 20,
+            llm_cost_usd: 0.001,
+            llm_cost_unknown_models: [],
+          },
+        }),
+      ],
+      [],
+      { period: 'all', now: NOW },
+    );
+    expect(report.llmCost.totalCostUsd).toBe(0.003);
   });
 });
 

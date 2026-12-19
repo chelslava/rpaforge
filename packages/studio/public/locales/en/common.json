@@ -1792,10 +1792,17 @@
       "totalRuns": "Total runs",
       "successRate": "Success rate",
       "medianDuration": "Median duration",
-      "p95Duration": "p95 duration"
+      "p95Duration": "p95 duration",
+      "llmCost": "LLM cost"
     },
     "durationTrend": "Duration trend",
     "trendLegend": "Each point is one run; red dots mark failures.",
+    "llmCost": {
+      "title": "LLM token spend",
+      "summary": "{{calls}} calls · {{tokens}} tokens",
+      "unknown": "unknown",
+      "unknownHint": "Runs with unknown model pricing: {{count}} — total cost is shown only when every LLM run has a known price."
+    },
     "topFailing": "Top failing activities",
     "topSlow": "Top slow activities",
     "failureReasons": "Failure reasons",
@@ -1805,7 +1812,11 @@
       "failures": "Failures",
       "lastError": "Last error",
       "median": "Median",
-      "runs": "Runs"
+      "runs": "Runs",
+      "process": "Process",
+      "calls": "Calls",
+      "tokens": "Tokens",
+      "cost": "Cost (USD)"
     }
   },
   "problems": {

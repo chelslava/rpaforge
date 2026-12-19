@@ -400,18 +400,32 @@ class ServeApp:
         if run is None:
             return 404, {"error": f"no run record for item '{item_id}'"}
         run = dict(run)
-        run["steps"] = self._load_steps(run.get("audit_path"))
+        audit = self._load_audit(run.get("audit_path"))
+        raw_steps = audit.get("steps", [])
+        run["steps"] = (
+            [s for s in raw_steps if isinstance(s, dict)]
+            if isinstance(raw_steps, list)
+            else []
+        )
+        if audit.get("llm_usage") is not None:
+            run["llm_usage"] = audit["llm_usage"]
         return 200, run
 
-    def _load_steps(self, audit_path: Any) -> list[dict[str, Any]]:
-        """Per-step records from the run's audit JSON, when written yet."""
+    def _load_audit(self, audit_path: Any) -> dict[str, Any]:
+        """Audit JSON for the run, or ``{}`` when missing/unreadable."""
         if not audit_path:
-            return []
+            return {}
         try:
             data = json.loads(Path(str(audit_path)).read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _load_steps(self, audit_path: Any) -> list[dict[str, Any]]:
+        """Per-step records from the run's audit JSON, when written yet."""
+        steps = self._load_audit(audit_path).get("steps", [])
+        if not isinstance(steps, list):
             return []
-        steps = data.get("steps", []) if isinstance(data, dict) else []
         return [s for s in steps if isinstance(s, dict)]
 
     def run_logs_payload(

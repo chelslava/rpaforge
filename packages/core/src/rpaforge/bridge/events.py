@@ -129,6 +129,7 @@ class ProcessFinishedEvent(BridgeEvent):
     status: str = "pass"
     duration: float = 0.0
     message: str | None = None
+    llm_usage: dict[str, Any] | None = None
 
     @classmethod
     def event_type(cls) -> str:
@@ -144,6 +145,8 @@ class ProcessFinishedEvent(BridgeEvent):
         )
         if self.message:
             result["message"] = self.message
+        if self.llm_usage is not None:
+            result["llmUsage"] = self.llm_usage
         return result
 
 

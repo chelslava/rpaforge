@@ -96,4 +96,35 @@ describe('ExecutionAnalyticsDialog', () => {
     expect(screen.getByTestId('analytics-empty')).toBeTruthy();
     expect(screen.queryByTestId('analytics-kpis')).toBeNull();
   });
+
+  test('renders per-process LLM cost table when runs carry usage', () => {
+    useExecutionHistoryStore.setState({
+      history: [
+        entry({
+          id: 'llm-1',
+          processName: 'Invoices',
+          llmUsage: {
+            llm_calls: 3,
+            total_tokens: 1200,
+            prompt_tokens: 800,
+            completion_tokens: 400,
+            llm_cost_usd: 0.025,
+            llm_cost_unknown_models: [],
+          },
+        }),
+      ],
+    });
+    renderDialog();
+    const kpis = screen.getByTestId('analytics-kpis').textContent ?? '';
+    expect(kpis).toContain('$0.0250');
+    const table = screen.getByTestId('analytics-llm-cost').textContent ?? '';
+    expect(table).toContain('Invoices');
+    expect(table).toContain('1200');
+    expect(table).toContain('$0.0250');
+  });
+
+  test('hides LLM cost table when no runs used LLMs', () => {
+    renderDialog();
+    expect(screen.queryByTestId('analytics-llm-cost')).toBeNull();
+  });
 });

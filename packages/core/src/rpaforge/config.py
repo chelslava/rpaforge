@@ -121,6 +121,12 @@ ENV_EMBEDDINGS_MODEL = "RPAFORGE_EMBEDDINGS_MODEL"
 ENV_EMBEDDINGS_API_KEY = "RPAFORGE_EMBEDDINGS_API_KEY"
 #: Environment variable that pins the vector dimension for ``hashing`` embedder.
 ENV_EMBEDDINGS_DIM = "RPAFORGE_EMBEDDINGS_DIM"
+#: Environment variable with the per-day LLM spend cap in USD (issue #905).
+#: Unset or empty means no cap.
+ENV_LLM_DAILY_BUDGET_USD = "RPAFORGE_LLM_DAILY_BUDGET_USD"
+#: Environment variable opting in to redacted prompt/response preview
+#: attributes on gen_ai OTel spans (issue #905). Off by default.
+ENV_OTEL_LLM_CAPTURE = "RPAFORGE_OTEL_LLM_CAPTURE"
 
 #: Fallback log level when ``RPAFORGE_LOG_LEVEL`` is unset or unrecognized.
 DEFAULT_LOG_LEVEL = "INFO"

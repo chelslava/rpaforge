@@ -1792,10 +1792,17 @@
       "totalRuns": "Ejecuciones totales",
       "successRate": "Tasa de éxito",
       "medianDuration": "Duración mediana",
-      "p95Duration": "Duración p95"
+      "p95Duration": "Duración p95",
+      "llmCost": "Coste LLM"
     },
     "durationTrend": "Tendencia de duración",
     "trendLegend": "Cada punto es una ejecución; los puntos rojos marcan fallos.",
+    "llmCost": {
+      "title": "Gasto de tokens LLM",
+      "summary": "{{calls}} llamadas · {{tokens}} tokens",
+      "unknown": "desconocido",
+      "unknownHint": "Ejecuciones con precio de modelo desconocido: {{count}} — el coste total solo se muestra cuando todas las ejecuciones LLM tienen un precio conocido."
+    },
     "topFailing": "Actividades con más fallos",
     "topSlow": "Actividades más lentas",
     "failureReasons": "Causas de los fallos",
@@ -1805,7 +1812,11 @@
       "failures": "Fallos",
       "lastError": "Último error",
       "median": "Mediana",
-      "runs": "Ejecuciones"
+      "runs": "Ejecuciones",
+      "process": "Proceso",
+      "calls": "Llamadas",
+      "tokens": "Tokens",
+      "cost": "Coste (USD)"
     }
   },
   "problems": {
