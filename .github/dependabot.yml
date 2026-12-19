@@ -51,6 +51,10 @@ updates:
     labels:
       - "dependencies"
       - "ci"
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
 
   # Security vulnerability alerts for GitHub Advisories
   - package-ecosystem: "pip"

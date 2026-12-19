@@ -38,7 +38,7 @@ jobs:
       # queries: security-and-quality runs both the default security suite and
       # additional quality checks (e.g. dead code, unreachable branches).
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: python
           queries: security-and-quality
@@ -68,7 +68,7 @@ jobs:
       # category "/language:python" namespaces the results so Python and
       # TypeScript alerts appear as separate entries in the dashboard.
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: "/language:python"
 
@@ -86,7 +86,7 @@ jobs:
       # Initialize the CodeQL database for JavaScript and TypeScript.
       # The "javascript-typescript" language key covers both .js and .ts files.
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: javascript-typescript
           queries: security-and-quality
@@ -114,6 +114,6 @@ jobs:
       # category "/language:javascript-typescript" keeps these alerts separate
       # from the Python results in the Security tab.
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: "/language:javascript-typescript"
