@@ -67,7 +67,7 @@ dataframes = [
     "xlsxwriter>=3,<6",
 ]
 idp = [
-    "pypdf>=6.15.0,<7.0.0",
+    "pypdf>=7.2.0,<8.0.0",
     "python-docx>=1.1,<2",
     "pillow>=13.0.0",
     "pypdfium2>=4,<8",
