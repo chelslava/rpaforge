@@ -1752,6 +1752,7 @@
       "setActive": "{{name}} als aktive Verbindung verwenden",
       "tokenSet": "Token gesetzt",
       "tokenMissing": "Kein Token",
+      "identity": "Identität: {{name}}",
       "check": "Zustand von {{name}} prüfen",
       "edit": "{{name}} bearbeiten",
       "delete": "{{name}} entfernen",

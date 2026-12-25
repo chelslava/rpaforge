@@ -61,14 +61,21 @@ fail-closed and backward compatible with the single-token setup:
   the banner switches to `https://`. A non-loopback bind without TLS is
   **refused** unless `--allow-insecure` is passed explicitly (logged
   loudly — bearer tokens would cross the wire in clear text).
-- **Scoped tokens + rotation** — `--token-file` accepts one
-  `TOKEN[:SCOPE]` entry per line (`admin` | `trigger` | `read`; bare
-  entries are admin, so the pre-#908 single token keeps working). `read`
-  covers the observation surface (`/runs*`, `/queues/*/items`,
-  `/schedules` GETs), `trigger` covers `POST /trigger`, `admin` covers
-  mutations (cancel, requeue, schedule PUT/DELETE). The file is
-  hot-reloaded on change — rotate tokens without a restart; a malformed
-  rotated-in file keeps the last-good entries.
+- **Scoped tokens + rotation** — `--token-file` accepts one entry per
+  line (`admin` | `trigger` | `read`; bare entries are admin, so the
+  pre-#908 single token keeps working). `read` covers the observation
+  surface (`/runs*`, `/queues/*/items`, `/schedules` GETs), `trigger`
+  covers `POST /trigger`, `admin` covers mutations (cancel, requeue,
+  schedule PUT/DELETE). Entries may also name the principal and restrict
+  it to specific work queues (issue #926):
+  `TOKEN:IDENTITY:SCOPE[:QUEUE,QUEUE...]` — e.g. `ci-key:ci-bot:trigger:jobs,nightly`.
+  Queue operations (list/requeue/trigger/diagnose) outside the granted
+  queues answer `403` naming the queue, and the denied queue never burns
+  the auth-failure budget. The identity surfaces in NDJSON audit events,
+  serve logs, and the authenticated `/healthz` payload (visible in
+  Control Tower). The file is hot-reloaded on change — rotate tokens
+  without a restart; a malformed rotated-in file keeps the last-good
+  entries.
 - **Auth-failure rate limiting** — per-source-IP token bucket over failed
   authorizations; an exhausted bucket answers `429` + `Retry-After`
   before any auth verdict. Successful auth resets the bucket, so normal
@@ -351,7 +358,8 @@ never import it.
 
 - **Stack:** stdlib `ThreadingHTTPServer` + TLS with the exact `serve`
   security posture (`--token` / `--token-file` with `admin`/`trigger`/`read`
-  scopes and hot-reload, per-IP auth-failure rate limiting, deny-by-default
+  scopes, named principals and per-queue grants — issue #926, hot-reload,
+  per-IP auth-failure rate limiting, deny-by-default
   CORS, and refusal to bind non-loopback without TLS unless
   `--allow-insecure` is passed). No FastAPI or Redis.
 - **Storage:** namespaced `orchestrator_*` tables created additively in the

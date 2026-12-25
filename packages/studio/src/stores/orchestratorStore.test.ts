@@ -64,6 +64,7 @@ const resetStore = () => {
     activeConnectionId: null,
     health: {},
     healthMessage: {},
+    connectionIdentity: {},
     runs: [],
     runsFilter: null,
     runsLoading: false,
@@ -109,6 +110,27 @@ describe('orchestratorStore', () => {
     const health = await useOrchestratorStore.getState().checkHealth('conn-1');
     expect(health).toBe('healthy');
     expect(useOrchestratorStore.getState().health['conn-1']).toBe('healthy');
+  });
+
+  test('checkHealth captures the resolved identity when provided', async () => {
+    proxyMock.mockResolvedValueOnce(
+      jsonResponse({ status: 'ok', identity: 'studio-1' }),
+    );
+    await useOrchestratorStore.getState().checkHealth('conn-1');
+    expect(useOrchestratorStore.getState().connectionIdentity['conn-1']).toBe(
+      'studio-1',
+    );
+  });
+
+  test('checkHealth clears a stale identity on failure', async () => {
+    useOrchestratorStore.setState({ connectionIdentity: { 'conn-1': 'studio-1' } });
+    proxyMock.mockResolvedValueOnce(
+      jsonResponse({ error: 'invalid or missing auth token' }, 401),
+    );
+    await useOrchestratorStore.getState().checkHealth('conn-1');
+    expect(
+      useOrchestratorStore.getState().connectionIdentity['conn-1'],
+    ).toBeUndefined();
   });
 
   test('checkHealth maps 401 to auth-error', async () => {

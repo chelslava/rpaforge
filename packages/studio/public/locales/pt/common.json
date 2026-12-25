@@ -1751,6 +1751,7 @@
       "setActive": "Usar {{name}} como conexão ativa",
       "tokenSet": "Token definido",
       "tokenMissing": "Sem token",
+      "identity": "Identidade: {{name}}",
       "check": "Verificar disponibilidade de {{name}}",
       "edit": "Editar {{name}}",
       "delete": "Remover {{name}}",

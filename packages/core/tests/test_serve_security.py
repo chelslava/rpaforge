@@ -134,6 +134,91 @@ class TestTokenRegistry:
         assert not registry.allows(SCOPE_READ, SCOPE_TRIGGER)
 
 
+class TestNamedPrincipals:
+    """Named identities and per-queue grants (issue #926)."""
+
+    def _registry(self, tmp_path: Path, text: str) -> TokenRegistry:
+        token_file = tmp_path / "tokens"
+        token_file.write_text(text, encoding="utf-8")
+        return TokenRegistry(None, token_file)
+
+    def test_mixed_entry_forms_parse(self, tmp_path: Path) -> None:
+        registry = self._registry(
+            tmp_path,
+            "# comment\nadmin-secret\nrobot-key:trigger\n"
+            "studio-key:ci-bot:trigger:jobs,nightly\nops-key:ops:admin\n",
+        )
+        assert registry.lookup("admin-secret") == SCOPE_ADMIN
+        assert registry.lookup("robot-key") == SCOPE_TRIGGER
+        assert registry.lookup("studio-key") == SCOPE_TRIGGER
+        assert registry.lookup("ops-key") == SCOPE_ADMIN
+        assert registry.lookup("unknown") is None
+
+    def test_authenticate_returns_principal(self, tmp_path: Path) -> None:
+        registry = self._registry(tmp_path, "k:ci-bot:trigger:jobs,nightly\n")
+        principal = registry.authenticate("k")
+        assert principal is not None
+        assert principal.scope == SCOPE_TRIGGER
+        assert principal.identity == "ci-bot"
+        assert principal.grants == frozenset({"jobs", "nightly"})
+        assert principal.allows_queue("jobs")
+        assert not principal.allows_queue("billing")
+        assert registry.authenticate("nope") is None
+
+    def test_principal_without_grants_allows_every_queue(self, tmp_path: Path) -> None:
+        registry = self._registry(tmp_path, "k:ci-bot:trigger\n")
+        principal = registry.authenticate("k")
+        assert principal is not None
+        assert principal.grants is None
+        assert principal.allows_queue("anything")
+
+    def test_legacy_entries_have_no_identity(self, tmp_path: Path) -> None:
+        registry = self._registry(tmp_path, "plain\nscoped:read\n")
+        for token in ("plain", "scoped"):
+            principal = registry.authenticate(token)
+            assert principal is not None
+            assert principal.identity is None
+            assert principal.grants is None
+
+    def test_static_token_is_unnamed_admin(self) -> None:
+        registry = TokenRegistry("env-tok")
+        principal = registry.authenticate("env-tok")
+        assert principal is not None
+        assert principal.scope == SCOPE_ADMIN
+        assert principal.identity is None
+        assert principal.grants is None
+
+    def test_two_part_entry_still_validates_scope(self, tmp_path: Path) -> None:
+        with pytest.raises(TokenConfigError, match="unknown scope"):
+            self._registry(tmp_path, "key:root\n")
+
+    def test_unknown_scope_in_named_form_rejected(self, tmp_path: Path) -> None:
+        with pytest.raises(TokenConfigError, match="unknown scope"):
+            self._registry(tmp_path, "key:studio:root\n")
+
+    def test_empty_identity_rejected(self, tmp_path: Path) -> None:
+        with pytest.raises(TokenConfigError, match="empty identity"):
+            self._registry(tmp_path, "key::read\n")
+
+    def test_too_many_fields_rejected(self, tmp_path: Path) -> None:
+        with pytest.raises(TokenConfigError, match="too many"):
+            self._registry(tmp_path, "key:studio:read:jobs:extra\n")
+
+    def test_empty_grant_name_rejected(self, tmp_path: Path) -> None:
+        with pytest.raises(TokenConfigError, match="empty queue name"):
+            self._registry(tmp_path, "key:studio:read:jobs,,nightly\n")
+
+    def test_identity_with_comma_rejected(self, tmp_path: Path) -> None:
+        with pytest.raises(TokenConfigError, match="commas"):
+            self._registry(tmp_path, "key:stu,dio:read\n")
+
+    def test_grants_are_deduplicated(self, tmp_path: Path) -> None:
+        registry = self._registry(tmp_path, "key:studio:admin:jobs,jobs\n")
+        principal = registry.authenticate("key")
+        assert principal is not None
+        assert principal.grants == frozenset({"jobs"})
+
+
 class TestAuthRateLimiter:
     """Per-IP failure bucket semantics."""
 

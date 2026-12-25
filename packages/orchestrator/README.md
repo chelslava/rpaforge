@@ -61,8 +61,12 @@ explicitly (bearer tokens would cross the wire in clear text).
   for existing Control Tower clients.
 
 Tokens come from `--token` (`RPAFORGE_ORCHESTRATOR_TOKEN`) and/or
-`--token-file` with one `TOKEN[:SCOPE]` entry per line (`admin` | `trigger`
-| `read`; bare entries are `admin`), hot-reloaded on change.
+`--token-file` with one entry per line (`admin` | `trigger` | `read`;
+bare entries are `admin`), hot-reloaded on change. Named principals with
+per-queue grants use `TOKEN:IDENTITY:SCOPE[:QUEUE,QUEUE...]` (issue #926):
+schedule PUT/DELETE is grant-checked against the target queue (403 naming
+the queue when denied), and the identity appears in NDJSON audit events
+and the authenticated `/healthz` payload.
 
 ### Server-side schedules (single enqueuer)
 

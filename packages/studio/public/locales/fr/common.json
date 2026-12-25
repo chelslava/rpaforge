@@ -1751,6 +1751,7 @@
       "setActive": "Utiliser {{name}} comme connexion active",
       "tokenSet": "Jeton défini",
       "tokenMissing": "Aucun jeton",
+      "identity": "Identité : {{name}}",
       "check": "Vérifier l'état de {{name}}",
       "edit": "Modifier {{name}}",
       "delete": "Supprimer {{name}}",

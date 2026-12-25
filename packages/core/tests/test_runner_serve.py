@@ -967,3 +967,279 @@ class TestDiagnoseAPI:
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class TestRbacQueueGrants:
+    """Per-queue grant enforcement on the queue operation surface (#926)."""
+
+    @pytest.fixture()
+    def app(self, tmp_path: Path) -> tuple[ServeApp, SQLiteQueueStore]:
+        token_file = tmp_path / "tokens.txt"
+        token_file.write_text(
+            "root-key\n"
+            "jobs-ops:ops-bot:admin:jobs\n"
+            "night-ops:night-bot:trigger:nightly\n"
+            "jobs-reader:studio-1:read:jobs\n",
+            encoding="utf-8",
+        )
+        store = SQLiteQueueStore(db_path=tmp_path / "queue.db")
+        config = ServeConfig(queue_name="jobs", token_file=token_file, token=None)
+        return ServeApp(config, store=store), store
+
+    def test_admin_unaffected_by_grants(
+        self, app: tuple[ServeApp, SQLiteQueueStore]
+    ) -> None:
+        serve_app, _store = app
+        status, _ = serve_app.trigger({"diagram_path": "x.process"}, "Bearer root-key")
+        assert status == 202
+
+    def test_jobs_admin_passes_own_queue(
+        self, app: tuple[ServeApp, SQLiteQueueStore]
+    ) -> None:
+        serve_app, _store = app
+        status, _ = serve_app.trigger({"diagram_path": "x.process"}, "Bearer jobs-ops")
+        assert status == 202
+
+    def test_trigger_denied_when_serve_queue_not_granted(
+        self, app: tuple[ServeApp, SQLiteQueueStore]
+    ) -> None:
+        serve_app, _store = app
+        status, payload = serve_app.trigger(
+            {"diagram_path": "x.process"}, "Bearer night-ops"
+        )
+        assert status == 403
+        assert "jobs" in payload["error"]
+        assert "night-bot" in payload["error"]
+
+    def test_list_items_denied_in_ungranted_queue(
+        self, app: tuple[ServeApp, SQLiteQueueStore]
+    ) -> None:
+        serve_app, _store = app
+        status, payload = serve_app.queue_items_payload(
+            "billing", authorization_header="Bearer jobs-reader"
+        )
+        assert status == 403
+        assert "billing" in payload["error"]
+
+    def test_list_items_allowed_in_granted_queue(
+        self, app: tuple[ServeApp, SQLiteQueueStore]
+    ) -> None:
+        serve_app, _store = app
+        status, _ = serve_app.queue_items_payload(
+            "jobs", authorization_header="Bearer jobs-reader"
+        )
+        assert status == 200
+
+    def test_requeue_denied_in_ungranted_queue(
+        self, app: tuple[ServeApp, SQLiteQueueStore]
+    ) -> None:
+        serve_app, _store = app
+        status, payload = serve_app.requeue_item("billing", "x", "Bearer jobs-ops")
+        assert status == 403
+        assert "billing" in payload["error"]
+
+    def test_requeue_allowed_in_granted_queue(
+        self, app: tuple[ServeApp, SQLiteQueueStore]
+    ) -> None:
+        serve_app, store = app
+        dead = store.add_item("jobs", {"diagram_path": "x.process"})
+        store.set_item_status(dead.id, "DeadLetter", retry=False)
+        status, payload = serve_app.requeue_item("jobs", dead.id, "Bearer jobs-ops")
+        assert status == 200
+        assert payload["requeued"] == 1
+
+    def test_diagnose_denied_in_ungranted_queue(
+        self, app: tuple[ServeApp, SQLiteQueueStore]
+    ) -> None:
+        serve_app, _store = app
+        status, payload = serve_app.diagnose_item("billing", "x", "Bearer jobs-ops")
+        assert status == 403
+        assert "billing" in payload["error"]
+
+    def test_diagnosis_read_denied_in_ungranted_queue(
+        self, app: tuple[ServeApp, SQLiteQueueStore]
+    ) -> None:
+        serve_app, _store = app
+        status, payload = serve_app.item_diagnosis("billing", "x", "Bearer jobs-reader")
+        assert status == 403
+        assert "billing" in payload["error"]
+
+
+class TestRbacAuditIdentity:
+    """Identity surfaces in NDJSON security-audit events (issue #926)."""
+
+    def _app_with_events(
+        self,
+        tmp_path: Path,
+        stream: io.StringIO,
+        tokens: str,
+        **kwargs: object,
+    ) -> tuple[ServeApp, SQLiteQueueStore]:
+        token_file = tmp_path / "tokens.txt"
+        token_file.write_text(tokens, encoding="utf-8")
+        store = SQLiteQueueStore(db_path=tmp_path / "queue.db")
+        config = ServeConfig(
+            queue_name="jobs",
+            token_file=token_file,
+            token=None,
+            ndjson=True,
+            event_logger=EventLogger(stream=stream, ndjson=True),
+            **kwargs,
+        )
+        return ServeApp(config, store=store), store
+
+    @staticmethod
+    def _events(stream: io.StringIO) -> list[dict]:
+        return [
+            json.loads(line) for line in stream.getvalue().splitlines() if line.strip()
+        ]
+
+    def test_trigger_event_carries_identity(self, tmp_path: Path) -> None:
+        stream = io.StringIO()
+        app, _store = self._app_with_events(
+            tmp_path, stream, "ci-key:ci-bot:trigger:jobs\n"
+        )
+        status, _ = app.trigger({"diagram_path": "x.process"}, "Bearer ci-key")
+        assert status == 202
+        events = self._events(stream)
+        assert events[-1]["event"] == "trigger_enqueued"
+        assert events[-1]["identity"] == "ci-bot"
+
+    def test_legacy_token_records_null_identity(self, tmp_path: Path) -> None:
+        stream = io.StringIO()
+        app, _store = self._app_with_events(tmp_path, stream, "root-key\n")
+        status, _ = app.trigger({"diagram_path": "x.process"}, "Bearer root-key")
+        assert status == 202
+        events = self._events(stream)
+        assert events[-1]["event"] == "trigger_enqueued"
+        assert events[-1]["identity"] is None
+
+    def test_cancel_event_carries_identity(self, tmp_path: Path) -> None:
+        stream = io.StringIO()
+        app, store = self._app_with_events(
+            tmp_path, stream, "jobs-ops:ops-bot:admin:jobs\n"
+        )
+        item = store.add_item("jobs", {"diagram_path": "x.process"})
+        status, _ = app.cancel_run(item.id, "Bearer jobs-ops")
+        assert status == 200
+        events = self._events(stream)
+        assert events[-1]["event"] == "run_cancel_requested"
+        assert events[-1]["identity"] == "ops-bot"
+        assert events[-1]["queue"] == "jobs"
+        assert events[-1]["stage"] == "before_pickup"
+
+    def test_requeue_event_carries_identity(self, tmp_path: Path) -> None:
+        stream = io.StringIO()
+        app, store = self._app_with_events(
+            tmp_path, stream, "jobs-ops:ops-bot:admin:jobs\n"
+        )
+        dead = store.add_item("jobs", {"diagram_path": "x.process"})
+        store.set_item_status(dead.id, "DeadLetter", retry=False)
+        status, _ = app.requeue_item("jobs", dead.id, "Bearer jobs-ops")
+        assert status == 200
+        events = self._events(stream)
+        assert events[-1]["event"] == "dead_letter_requeued"
+        assert events[-1]["identity"] == "ops-bot"
+        assert events[-1]["queue"] == "jobs"
+
+    def test_diagnose_event_carries_identity(self, tmp_path: Path) -> None:
+        from tests.test_diagnosis import _ScriptedClient
+
+        stream = io.StringIO()
+        app, store = self._app_with_events(
+            tmp_path,
+            stream,
+            "jobs-ops:ops-bot:admin:jobs\n",
+            diagnosis_client_factory=lambda: _ScriptedClient(
+                [TestDiagnoseAPI.VALID_DIAGNOSIS]
+            ),
+        )
+        item_id = TestDiagnoseAPI()._dead_letter_item(store, tmp_path)
+        status, _ = app.diagnose_item("jobs", item_id, "Bearer jobs-ops")
+        assert status == 200
+        events = self._events(stream)
+        diagnosed = [e for e in events if e["event"] == "item_diagnosed"]
+        assert diagnosed[-1]["identity"] == "ops-bot"
+        assert diagnosed[-1]["queue"] == "jobs"
+
+    def test_health_payload_reports_identity(self, tmp_path: Path) -> None:
+        token_file = tmp_path / "tokens.txt"
+        token_file.write_text(
+            "viewer:studio-1:read:jobs\nlegacy:read\n", encoding="utf-8"
+        )
+        app = ServeApp(
+            ServeConfig(queue_name="jobs", token_file=token_file, token=None),
+            store=SQLiteQueueStore(db_path=tmp_path / "queue.db"),
+        )
+        httpd, port = _start_server(app)
+        try:
+            status, payload = _request(
+                port,
+                "GET",
+                "/healthz",
+                headers={"Authorization": "Bearer viewer"},
+            )
+            assert status == 200
+            assert payload["identity"] == "studio-1"
+            _status, payload = _request(
+                port,
+                "GET",
+                "/healthz",
+                headers={"Authorization": "Bearer legacy"},
+            )
+            assert "identity" not in payload
+            _status, payload = _request(port, "GET", "/healthz")
+            assert payload == {"status": "ok"}
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+class TestGrantDenialsSkipRateLimit:
+    """403-by-grant never consumes the per-IP auth-failure budget (#926)."""
+
+    def test_grant_403_storm_leaves_limiter_full(self, tmp_path: Path) -> None:
+        token_file = tmp_path / "tokens.txt"
+        token_file.write_text("limited:ops-bot:admin:jobs\n", encoding="utf-8")
+        app = ServeApp(
+            ServeConfig(
+                queue_name="jobs",
+                token_file=token_file,
+                token=None,
+                auth_max_failures=2,
+                auth_refill_per_minute=1.0,
+            ),
+            store=SQLiteQueueStore(db_path=tmp_path / "queue.db"),
+        )
+        httpd, port = _start_server(app)
+        try:
+            # Repeated grant denials: valid token, ungranted queue.
+            for _ in range(5):
+                status, payload = _request(
+                    port,
+                    "GET",
+                    "/queues/billing/items",
+                    headers={"Authorization": "Bearer limited"},
+                )
+                assert status == 403
+                assert "billing" in payload["error"]
+            # The failure bucket is untouched: two honest 401s get through...
+            for _ in range(2):
+                status, _ = _request(
+                    port,
+                    "GET",
+                    "/runs",
+                    headers={"Authorization": "Bearer wrong"},
+                )
+                assert status == 401
+            # ...and only the third bad-token attempt trips the limiter.
+            status, _ = _request(
+                port,
+                "GET",
+                "/runs",
+                headers={"Authorization": "Bearer wrong"},
+            )
+            assert status == 429
+        finally:
+            httpd.shutdown()
+            httpd.server_close()

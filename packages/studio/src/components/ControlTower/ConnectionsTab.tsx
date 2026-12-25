@@ -23,6 +23,7 @@ const ConnectionsTab: React.FC<ConnectionsTabProps> = ({ embedded = false }) => 
   const connections = useOrchestratorStore((s) => s.connections);
   const health = useOrchestratorStore((s) => s.health);
   const healthMessage = useOrchestratorStore((s) => s.healthMessage);
+  const connectionIdentity = useOrchestratorStore((s) => s.connectionIdentity);
   const activeConnectionId = useOrchestratorStore((s) => s.activeConnectionId);
   const setActiveConnection = useOrchestratorStore((s) => s.setActiveConnection);
   const addConnection = useOrchestratorStore((s) => s.addConnection);
@@ -113,6 +114,13 @@ const ConnectionsTab: React.FC<ConnectionsTabProps> = ({ embedded = false }) => 
                     <span className="font-semibold text-ui-text">{connection.name}</span>
                   </div>
                   <div className="font-mono text-ui-text-muted">{connection.baseUrl}</div>
+                  {connectionIdentity[connection.id] && (
+                    <div className="text-ui-text-muted" data-testid="orchestrator-connection-identity">
+                      {t('orchestrator.connections.identity', {
+                        name: connectionIdentity[connection.id],
+                      })}
+                    </div>
+                  )}
                   {healthMessage[connection.id] && (
                     <div className="text-red-500">{healthMessage[connection.id]}</div>
                   )}

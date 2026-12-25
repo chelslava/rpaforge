@@ -76,6 +76,7 @@ const TRANSLATIONS: Record<string, string> = {
   'orchestrator.schedules.confirmDelete': 'Confirm delete',
   'orchestrator.connections.tokenSet': 'Token set',
   'orchestrator.connections.tokenMissing': 'No token',
+  'orchestrator.connections.identity': 'Identity: {{name}}',
   'orchestrator.connections.empty': 'No daemon connections yet. Add one to start monitoring runs.',
   'orchestrator.metrics.title': 'Host',
   'orchestrator.metrics.uptime': 'Uptime',

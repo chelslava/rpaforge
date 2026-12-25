@@ -1752,6 +1752,7 @@
       "setActive": "将 {{name}} 设为活动连接",
       "tokenSet": "已设置令牌",
       "tokenMissing": "无令牌",
+      "identity": "标识：{{name}}",
       "check": "检查 {{name}} 的健康状态",
       "edit": "编辑 {{name}}",
       "delete": "移除 {{name}}",

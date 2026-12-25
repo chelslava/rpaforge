@@ -138,6 +138,8 @@ interface OrchestratorState {
   activeConnectionId: string | null;
   health: Record<string, ConnectionHealth>;
   healthMessage: Record<string, string>;
+  /** Resolved serve/orchestrator token identity per connection (issue #926). */
+  connectionIdentity: Record<string, string>;
   runs: ServeRun[];
   runsFilter: string | null;
   runsLoading: boolean;
@@ -203,6 +205,7 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
   activeConnectionId: null,
   health: {},
   healthMessage: {},
+  connectionIdentity: {},
   runs: [],
   runsFilter: null,
   runsLoading: false,
@@ -282,10 +285,13 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
       delete health[id];
       const healthMessage = { ...state.healthMessage };
       delete healthMessage[id];
+      const connectionIdentity = { ...state.connectionIdentity };
+      delete connectionIdentity[id];
       return {
         connections,
         health,
         healthMessage,
+        connectionIdentity,
         activeConnectionId:
           state.activeConnectionId === id ? (connections[0]?.id ?? null) : state.activeConnectionId,
       };
@@ -298,25 +304,43 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
 
   checkHealth: async (connectionId) => {
     try {
-      const payload = await proxyJson<{ status: string; queue_backend?: string }>(connectionId,
+      const payload = await proxyJson<{
+        status: string;
+        queue_backend?: string;
+        identity?: string;
+      }>(connectionId,
         'GET',
         '/healthz',
       );
       const health: ConnectionHealth =
         payload.status === 'ok' ? 'healthy' : 'unreachable';
-      set((state) => ({
-        health: { ...state.health, [connectionId]: health },
-        healthMessage: { ...state.healthMessage, [connectionId]: '' },
-      }));
+      set((state) => {
+        const connectionIdentity = { ...state.connectionIdentity };
+        if (payload.identity) {
+          connectionIdentity[connectionId] = payload.identity;
+        } else {
+          delete connectionIdentity[connectionId];
+        }
+        return {
+          health: { ...state.health, [connectionId]: health },
+          healthMessage: { ...state.healthMessage, [connectionId]: '' },
+          connectionIdentity,
+        };
+      });
       return health;
     } catch (error) {
       const status = error instanceof OrchestratorRequestError ? error.status : null;
       const health: ConnectionHealth = status === 401 || status === 403 ? 'auth-error' : 'unreachable';
       const message = error instanceof Error ? error.message : 'Health check failed';
-      set((state) => ({
-        health: { ...state.health, [connectionId]: health },
-        healthMessage: { ...state.healthMessage, [connectionId]: message },
-      }));
+      set((state) => {
+        const connectionIdentity = { ...state.connectionIdentity };
+        delete connectionIdentity[connectionId];
+        return {
+          health: { ...state.health, [connectionId]: health },
+          healthMessage: { ...state.healthMessage, [connectionId]: message },
+          connectionIdentity,
+        };
+      });
       return health;
     }
   },

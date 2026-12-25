@@ -490,6 +490,170 @@ class TestScheduleEndpoints:
         assert metrics["schedules"]["total"] == 1
 
 
+@pytest.fixture()
+def rbac_server(db: FakePgDatabase, cp: OrchestratorControlPlane, tmp_path: Path):
+    tokens = tmp_path / "tokens.txt"
+    tokens.write_text(
+        "root-tok:admin\nviewer-tok:read\njobs-ops:ops-bot:admin:jobs\n",
+        encoding="utf-8",
+    )
+    httpd, app = build_server(
+        OrchestratorConfig(
+            port=0,
+            token_file=tokens,
+            schedule_poll_interval=0,
+            quiet=True,
+        ),
+        control_plane=cp,
+        leader=_leader(db),
+    )
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield httpd.server_address[1], app
+    finally:
+        app.stop()
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=2)
+
+
+class TestScheduleGrants:
+    """Queue-grant enforcement on schedule mutations + identity (issue #926)."""
+
+    def test_put_grant_enforced(self, rbac_server) -> None:
+        port, _ = rbac_server
+        status, payload = _http(
+            port,
+            "PUT",
+            "/orchestrator/v1/schedules/billing-nightly",
+            _spec("billing-nightly", queue="billing"),
+            token="jobs-ops",
+        )
+        assert status == 403
+        assert "billing" in payload["error"]
+        assert "ops-bot" in payload["error"]
+
+        status, saved = _http(
+            port,
+            "PUT",
+            "/orchestrator/v1/schedules/jobs-nightly",
+            _spec("jobs-nightly", queue="jobs"),
+            token="jobs-ops",
+        )
+        assert status == 200
+        assert saved["schedule"]["queue"] == "jobs"
+
+        # Admin without grants is unaffected.
+        status, _ = _http(
+            port,
+            "PUT",
+            "/orchestrator/v1/schedules/billing-daily",
+            _spec("billing-daily", queue="billing"),
+            token="root-tok",
+        )
+        assert status == 200
+
+    def test_delete_grant_enforced(self, rbac_server) -> None:
+        port, _ = rbac_server
+        _http(
+            port,
+            "PUT",
+            "/orchestrator/v1/schedules/billing-nightly",
+            _spec("billing-nightly", queue="billing"),
+            token="root-tok",
+        )
+        _http(
+            port,
+            "PUT",
+            "/orchestrator/v1/schedules/jobs-nightly",
+            _spec("jobs-nightly", queue="jobs"),
+            token="root-tok",
+        )
+
+        status, payload = _http(
+            port,
+            "DELETE",
+            "/orchestrator/v1/schedules/billing-nightly",
+            token="jobs-ops",
+        )
+        assert status == 403
+        assert "billing" in payload["error"]
+
+        # Own queue is deletable; admin unaffected on the billing one.
+        assert (
+            _http(
+                port,
+                "DELETE",
+                "/orchestrator/v1/schedules/jobs-nightly",
+                token="jobs-ops",
+            )[0]
+            == 200
+        )
+        assert (
+            _http(
+                port,
+                "DELETE",
+                "/orchestrator/v1/schedules/billing-nightly",
+                token="root-tok",
+            )[0]
+            == 200
+        )
+        # Unknown schedule still answers 404 (not a grant leak).
+        status, _ = _http(
+            port,
+            "DELETE",
+            "/orchestrator/v1/schedules/ghost",
+            token="root-tok",
+        )
+        assert status == 404
+
+    def test_upsert_event_carries_identity(
+        self, cp: OrchestratorControlPlane, tmp_path: Path
+    ) -> None:
+        import io
+        import json as jsonlib
+
+        from rpaforge.runner.logging import EventLogger
+        from rpaforge_orchestrator.app import OrchestratorApp, OrchestratorConfig
+
+        stream = io.StringIO()
+        tokens = tmp_path / "tokens.txt"
+        tokens.write_text("jobs-ops:ops-bot:admin:jobs\n", encoding="utf-8")
+        app = OrchestratorApp(
+            OrchestratorConfig(
+                token_file=tokens,
+                event_logger=EventLogger(stream=stream, ndjson=True),
+                quiet=True,
+            ),
+            control_plane=cp,
+        )
+        status, _ = app.put_schedule(
+            "nightly",
+            _spec("nightly", queue="jobs"),
+            authorization_header="Bearer jobs-ops",
+        )
+        assert status == 200
+        events = [
+            jsonlib.loads(line) for line in stream.getvalue().splitlines() if line
+        ]
+        assert events[-1]["event"] == "orchestrator_schedule_upserted"
+        assert events[-1]["identity"] == "ops-bot"
+        assert events[-1]["queue"] == "jobs"
+
+    def test_health_reports_identity(self, rbac_server) -> None:
+        port, _ = rbac_server
+        status, payload = _http(port, "GET", "/healthz", token="jobs-ops")
+        assert status == 200
+        assert payload["identity"] == "ops-bot"
+
+        _status, payload = _http(port, "GET", "/healthz", token="root-tok")
+        assert "identity" not in payload
+
+        _status, payload = _http(port, "GET", "/healthz")
+        assert payload == {"status": "ok"}
+
+
 class TestScheduleCliAndDaemonWarning:
     def test_seed_schedules_file(
         self,

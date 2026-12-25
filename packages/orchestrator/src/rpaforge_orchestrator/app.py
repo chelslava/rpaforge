@@ -32,7 +32,9 @@ from rpaforge.runner.serve_security import (
     SCOPE_READ,
     SCOPE_TRIGGER,
     AuthRateLimiter,
+    TokenPrincipal,
     TokenRegistry,
+    queue_grant_denial,
 )
 from rpaforge_orchestrator._version import __version__
 from rpaforge_orchestrator.leader import DEFAULT_LEADER_LOCK_KEY, PgAdvisoryLeader
@@ -128,11 +130,17 @@ class OrchestratorApp:
             }
         return self.leader.snapshot()
 
-    def health_payload(self, authenticated: bool = True) -> dict[str, Any]:
-        """Liveness document for ``GET /healthz`` (shrunk while anonymous)."""
+    def health_payload(
+        self, authenticated: bool = True, identity: str | None = None
+    ) -> dict[str, Any]:
+        """Liveness document for ``GET /healthz`` (shrunk while anonymous).
+
+        The resolved token identity is included when known so Control
+        Tower can show who it connects as (issue #926).
+        """
         if not authenticated:
             return {"status": "ok"}
-        return {
+        payload: dict[str, Any] = {
             "status": "ok",
             "service": "rpaforge-orchestrator",
             "version": __version__,
@@ -140,6 +148,9 @@ class OrchestratorApp:
             "is_leader": self._leader_snapshot()["is_leader"],
             "uptime_sec": round(time.monotonic() - self._started_monotonic, 3),
         }
+        if identity is not None:
+            payload["identity"] = identity
+        return payload
 
     def metrics_payload(self, authenticated: bool = True) -> dict[str, Any]:
         """Control-plane and leader metrics for ``GET /metrics``."""
@@ -213,11 +224,16 @@ class OrchestratorApp:
         """``PUT /orchestrator/v1/schedules/{name}`` — validate and upsert.
 
         Requires ``admin`` scope (same as serve's schedule mutations); specs
-        live in Postgres, so no same-host filesystem is required.
+        live in Postgres, so no same-host filesystem is required. A
+        principal with queue grants may only manage schedules targetting
+        the granted queues (issue #926).
         """
-        denied = self._authorize(SCOPE_ADMIN, authorization_header, token_header)
+        principal, denied = self._authorize_principal(
+            SCOPE_ADMIN, authorization_header, token_header
+        )
         if denied is not None:
             return denied
+        assert principal is not None  # invariant: set whenever denied is None
         body_name = str(body.get("name", "")).strip()
         if body_name and body_name != name:
             return 400, {
@@ -228,6 +244,9 @@ class OrchestratorApp:
             return 400, {
                 "error": "'queue' (non-empty target work-queue name) is required"
             }
+        target_queue = queue_name.strip()
+        if not principal.allows_queue(target_queue):
+            return 403, queue_grant_denial(principal, target_queue)
         raw_spec = {
             "name": name,
             "cron": body.get("cron"),
@@ -244,7 +263,7 @@ class OrchestratorApp:
             return 400, {"error": str(exc)}
         saved = self.control_plane.upsert_schedule(
             name=spec.name,
-            queue_name=queue_name.strip(),
+            queue_name=target_queue,
             spec={
                 "cron": spec.cron.expression,
                 "diagram_path": spec.diagram_path,
@@ -259,6 +278,7 @@ class OrchestratorApp:
                 "orchestrator_schedule_upserted",
                 schedule=spec.name,
                 queue=saved["queue"],
+                identity=principal.identity,
             )
         return 200, {"status": "ok", "schedule": saved}
 
@@ -268,15 +288,31 @@ class OrchestratorApp:
         authorization_header: str | None = None,
         token_header: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        """``DELETE /orchestrator/v1/schedules/{name}`` — remove one schedule."""
-        denied = self._authorize(SCOPE_ADMIN, authorization_header, token_header)
+        """``DELETE /orchestrator/v1/schedules/{name}`` — remove one schedule.
+
+        Grant-checked against the schedule's target queue: a principal
+        limited to other queues gets 403 naming the queue (issue #926).
+        """
+        principal, denied = self._authorize_principal(
+            SCOPE_ADMIN, authorization_header, token_header
+        )
         if denied is not None:
             return denied
-        if not self.control_plane.delete_schedule(name):
+        assert principal is not None  # invariant: set whenever denied is None
+        schedules = self.control_plane.list_schedules()
+        target = next((s for s in schedules if s.get("name") == name), None)
+        if target is None:
             return 404, {"error": f"schedule {name!r} not found"}
+        target_queue = str(target.get("queue", ""))
+        if not principal.allows_queue(target_queue):
+            return 403, queue_grant_denial(principal, target_queue)
+        self.control_plane.delete_schedule(name)
         if self.config.event_logger is not None:
             self.config.event_logger.emit(
-                "orchestrator_schedule_deleted", schedule=name
+                "orchestrator_schedule_deleted",
+                schedule=name,
+                queue=target_queue,
+                identity=principal.identity,
             )
         return 200, {"status": "deleted", "name": name}
 
@@ -381,17 +417,26 @@ class OrchestratorApp:
             "leader": self._leader_snapshot(),
         }
 
-    def _authorize(
+    def _authorize_principal(
         self,
         required_scope: str,
         authorization_header: str | None,
         token_header: str | None,
-    ) -> tuple[int, dict[str, Any]] | None:
-        """Scoped auth gate; returns an error tuple, or ``None`` when allowed."""
+        queue_name: str | None = None,
+    ) -> tuple[TokenPrincipal | None, tuple[int, dict[str, Any]] | None]:
+        """Scoped auth gate plus optional per-queue grant check.
+
+        Returns ``(principal, None)`` when allowed, else ``(None, error)``.
+        Grant denials answer 403 naming the queue and never consume the
+        per-IP auth-failure budget (issue #926).
+        """
         if not self.tokens.configured:
-            return 403, {
-                "error": "auth disabled: RPAFORGE_ORCHESTRATOR_TOKEN is not configured"
-            }
+            return None, (
+                403,
+                {
+                    "error": "auth disabled: RPAFORGE_ORCHESTRATOR_TOKEN is not configured"
+                },
+            )
         provided: str | None = None
         if authorization_header:
             scheme, _, credential = authorization_header.partition(" ")
@@ -399,18 +444,35 @@ class OrchestratorApp:
         if provided is None:
             provided = token_header
         if not provided:
-            return 401, {"error": "invalid or missing auth token"}
-        scope = self.tokens.lookup(provided)
-        if scope is None:
-            return 401, {"error": "invalid or missing auth token"}
-        if not self.tokens.allows(scope, required_scope):
-            return 403, {
-                "error": (
-                    f"token scope {scope!r} is not sufficient for this "
-                    f"endpoint (requires {required_scope!r})"
-                )
-            }
-        return None
+            return None, (401, {"error": "invalid or missing auth token"})
+        principal = self.tokens.authenticate(provided)
+        if principal is None:
+            return None, (401, {"error": "invalid or missing auth token"})
+        if not self.tokens.allows(principal.scope, required_scope):
+            return None, (
+                403,
+                {
+                    "error": (
+                        f"token scope {principal.scope!r} is not sufficient for this "
+                        f"endpoint (requires {required_scope!r})"
+                    )
+                },
+            )
+        if queue_name is not None and not principal.allows_queue(queue_name):
+            return None, (403, queue_grant_denial(principal, queue_name))
+        return principal, None
+
+    def _authorize(
+        self,
+        required_scope: str,
+        authorization_header: str | None,
+        token_header: str | None,
+    ) -> tuple[int, dict[str, Any]] | None:
+        """Scoped auth gate; returns an error tuple, or ``None`` when allowed."""
+        _principal, denied = self._authorize_principal(
+            required_scope, authorization_header, token_header
+        )
+        return denied
 
 
 def make_handler(app: OrchestratorApp) -> type[BaseHTTPRequestHandler]:
@@ -440,6 +502,17 @@ def make_handler(app: OrchestratorApp) -> type[BaseHTTPRequestHandler]:
 
         def _client_ip(self) -> str:
             return self.client_address[0] if self.client_address else "unknown"
+
+        def _soft_principal(self) -> TokenPrincipal | None:
+            """Resolve the bearer token without touching the failure limiter."""
+            provided: str | None = None
+            auth_header = self.headers.get("Authorization")
+            if auth_header:
+                scheme, _, credential = auth_header.partition(" ")
+                provided = credential.strip() if scheme.lower() == "bearer" else None
+            if provided is None:
+                provided = self.headers.get("X-Auth-Token")
+            return app.tokens.authenticate(provided) if provided else None
 
         def _auth_error(
             self, required_scope: str
@@ -492,26 +565,21 @@ def make_handler(app: OrchestratorApp) -> type[BaseHTTPRequestHandler]:
             return bool(app.config.deny_cross_origin and self.headers.get("Origin"))
 
         def _health_or_metrics(self, path: str) -> None:
-            authenticated = True
+            principal: TokenPrincipal | None = None
             if app.config.require_auth_health:
                 denied = self._auth_error(SCOPE_READ)
                 if denied is not None:
                     status, payload, headers = denied
                     self._send_json(status, payload, headers)
                     return
+                principal = self._soft_principal()
             else:
-                provided = None
-                auth_header = self.headers.get("Authorization")
-                if auth_header:
-                    scheme, _, credential = auth_header.partition(" ")
-                    provided = (
-                        credential.strip() if scheme.lower() == "bearer" else None
-                    )
-                if provided is None:
-                    provided = self.headers.get("X-Auth-Token")
-                authenticated = bool(provided and app.tokens.lookup(provided))
+                principal = self._soft_principal()
+            authenticated = principal is not None
             payload = (
-                app.health_payload(authenticated)
+                app.health_payload(
+                    authenticated, principal.identity if principal else None
+                )
                 if path == "/healthz"
                 else app.metrics_payload(authenticated)
             )

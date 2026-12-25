@@ -57,7 +57,9 @@ from rpaforge.runner.serve_security import (
     SCOPE_READ,
     SCOPE_TRIGGER,
     AuthRateLimiter,
+    TokenPrincipal,
     TokenRegistry,
+    queue_grant_denial,
 )
 
 logger = logging.getLogger("rpaforge.runner.serve")
@@ -173,20 +175,27 @@ class ServeApp:
 
     # -- GET ---------------------------------------------------------------
 
-    def health_payload(self, authenticated: bool = True) -> dict[str, Any]:
+    def health_payload(
+        self, authenticated: bool = True, identity: str | None = None
+    ) -> dict[str, Any]:
         """Liveness document for ``GET /healthz``.
 
         Unauthenticated LB probes get a minimal body; queue metadata is
         disclosure that only authenticated clients receive (issue #908).
+        The resolved token identity is included when known so Control
+        Tower can show who it connects as (issue #926).
         """
         if not authenticated:
             return {"status": "ok"}
-        return {
+        payload: dict[str, Any] = {
             "status": "ok",
             "queue": self.config.queue_name,
             "queue_backend": self.config.backend_name,
             "uptime_sec": round(time.monotonic() - self._started_monotonic, 3),
         }
+        if identity is not None:
+            payload["identity"] = identity
+        return payload
 
     def metrics_payload(self, authenticated: bool = True) -> dict[str, Any]:
         """Queue counters for ``GET /metrics`` (shrunk while anonymous)."""
@@ -202,6 +211,51 @@ class ServeApp:
 
     # -- POST /trigger -----------------------------------------------------
 
+    def _authorize_principal(
+        self,
+        required_scope: str,
+        authorization_header: str | None,
+        token_header: str | None,
+        queue_name: str | None = None,
+    ) -> tuple[TokenPrincipal | None, tuple[int, dict[str, Any]] | None]:
+        """Full auth gate: scope plus optional per-queue grant check.
+
+        Returns ``(principal, None)`` when allowed, else ``(None, error)``.
+        A principal whose token file entry lists queue grants may only
+        run queue operations against those queues; the 403 payload names
+        the denied queue. Grant denials never reach the failure limiter
+        (which counts 401s only, issue #926).
+        """
+        if not self.tokens.configured:
+            return None, (
+                403,
+                {"error": "auth disabled: RPAFORGE_SERVE_TOKEN is not configured"},
+            )
+        provided: str | None = None
+        if authorization_header:
+            scheme, _, credential = authorization_header.partition(" ")
+            provided = credential.strip() if scheme.lower() == "bearer" else None
+        if provided is None:
+            provided = token_header
+        if not provided:
+            return None, (401, {"error": "invalid or missing auth token"})
+        principal = self.tokens.authenticate(provided)
+        if principal is None:
+            return None, (401, {"error": "invalid or missing auth token"})
+        if not self.tokens.allows(principal.scope, required_scope):
+            return None, (
+                403,
+                {
+                    "error": (
+                        f"token scope {principal.scope!r} is not sufficient for this "
+                        f"endpoint (requires {required_scope!r})"
+                    )
+                },
+            )
+        if queue_name is not None and not principal.allows_queue(queue_name):
+            return None, (403, queue_grant_denial(principal, queue_name))
+        return principal, None
+
     def _authorize(
         self,
         required_scope: str,
@@ -211,31 +265,17 @@ class ServeApp:
         """Scoped auth gate; returns an error tuple, or ``None`` when allowed.
 
         Token-file rotation is picked up lazily inside
-        :meth:`TokenRegistry.lookup` (issue #908).
+        :meth:`TokenRegistry.authenticate` (issue #908).
         """
-        if not self.tokens.configured:
-            return 403, {
-                "error": "auth disabled: RPAFORGE_SERVE_TOKEN is not configured"
-            }
-        provided: str | None = None
-        if authorization_header:
-            scheme, _, credential = authorization_header.partition(" ")
-            provided = credential.strip() if scheme.lower() == "bearer" else None
-        if provided is None:
-            provided = token_header
-        if not provided:
-            return 401, {"error": "invalid or missing auth token"}
-        scope = self.tokens.lookup(provided)
-        if scope is None:
-            return 401, {"error": "invalid or missing auth token"}
-        if not self.tokens.allows(scope, required_scope):
-            return 403, {
-                "error": (
-                    f"token scope {scope!r} is not sufficient for this "
-                    f"endpoint (requires {required_scope!r})"
-                )
-            }
-        return None
+        _principal, denied = self._authorize_principal(
+            required_scope, authorization_header, token_header
+        )
+        return denied
+
+    def _emit_control_event(self, event_name: str, **kwargs: Any) -> None:
+        """NDJSON security-audit event for a control-plane mutation."""
+        if self.config.ndjson and self.config.event_logger is not None:
+            self.config.event_logger.emit(event_name, **kwargs)
 
     def trigger(
         self,
@@ -260,10 +300,16 @@ class ServeApp:
         token_header: str | None,
         policy_header: str | None,
     ) -> tuple[int, dict[str, Any]]:
-        denied = self._authorize(SCOPE_TRIGGER, authorization_header, token_header)
+        principal, denied = self._authorize_principal(
+            SCOPE_TRIGGER,
+            authorization_header,
+            token_header,
+            queue_name=self.config.queue_name,
+        )
         if denied is not None:
             otel.record_serve_trigger(self.config.queue_name, accepted=False)
             return denied
+        assert principal is not None  # invariant: set whenever denied is None
 
         diagram_path = body.get("diagram_path")
         if not isinstance(diagram_path, str) or not diagram_path.strip():
@@ -303,16 +349,19 @@ class ServeApp:
             reference=reference,
             priority=priority,
         )
-        if self.config.ndjson and self.config.event_logger is not None:
-            self.config.event_logger.emit(
-                "trigger_enqueued",
-                item_id=item.id,
-                queue=self.config.queue_name,
-                reference=reference,
-            )
+        self._emit_control_event(
+            "trigger_enqueued",
+            item_id=item.id,
+            queue=self.config.queue_name,
+            reference=reference,
+            identity=principal.identity,
+        )
         otel.record_serve_trigger(self.config.queue_name, accepted=True)
         logger.info(
-            "Trigger enqueued: item=%s queue=%s", item.id, self.config.queue_name
+            "Trigger enqueued: item=%s queue=%s identity=%s",
+            item.id,
+            self.config.queue_name,
+            principal.identity,
         )
         return 202, {
             "status": "queued",
@@ -475,9 +524,12 @@ class ServeApp:
         token_header: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """``POST /runs/{id}/cancel`` — cancel a queued or running run."""
-        denied = self._auth_denial(SCOPE_ADMIN, authorization_header, token_header)
+        principal, denied = self._authorize_principal(
+            SCOPE_ADMIN, authorization_header, token_header
+        )
         if denied is not None:
             return denied
+        assert principal is not None  # invariant: set whenever denied is None
         if not self.runs_supported:
             return self._runs_unsupported()
         try:
@@ -493,6 +545,19 @@ class ServeApp:
                 self.store.cancel_item(item_id, reason="cancelled via control plane")
             except ValueError as exc:
                 return 409, {"error": str(exc)}
+            self._emit_control_event(
+                "run_cancel_requested",
+                item_id=item_id,
+                queue=item.queue_name,
+                stage="before_pickup",
+                identity=principal.identity,
+            )
+            logger.info(
+                "Run cancelled: item=%s queue=%s identity=%s",
+                item_id,
+                item.queue_name,
+                principal.identity,
+            )
             return 200, {
                 "item_id": item_id,
                 "status": "cancelled",
@@ -503,6 +568,19 @@ class ServeApp:
                 self.store.request_cancel(item_id, reason="cancel via control plane")
             except ValueError as exc:
                 return 409, {"error": str(exc)}
+            self._emit_control_event(
+                "run_cancel_requested",
+                item_id=item_id,
+                queue=item.queue_name,
+                stage="cooperative",
+                identity=principal.identity,
+            )
+            logger.info(
+                "Run cancel requested: item=%s queue=%s identity=%s",
+                item_id,
+                item.queue_name,
+                principal.identity,
+            )
             return 202, {
                 "item_id": item_id,
                 "status": "cancel_requested",
@@ -619,7 +697,9 @@ class ServeApp:
         token_header: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """``GET /queues/{name}/items`` — recent items, newest first (issue #877)."""
-        denied = self._auth_denial(SCOPE_READ, authorization_header, token_header)
+        _principal, denied = self._authorize_principal(
+            SCOPE_READ, authorization_header, token_header, queue_name=queue_name
+        )
         if denied is not None:
             return denied
         if limit is not None:
@@ -643,9 +723,12 @@ class ServeApp:
         token_header: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """``POST /queues/{name}/items/{id}/requeue`` — requeue one DeadLetter item."""
-        denied = self._auth_denial(SCOPE_ADMIN, authorization_header, token_header)
+        principal, denied = self._authorize_principal(
+            SCOPE_ADMIN, authorization_header, token_header, queue_name=queue_name
+        )
         if denied is not None:
             return denied
+        assert principal is not None  # invariant: set whenever denied is None
         requeued = self.store.requeue_dead_letter(queue_name, item_id=item_id)
         if requeued == 0:
             return 404, {
@@ -653,6 +736,19 @@ class ServeApp:
                     f"dead-letter item {item_id!r} not found in queue {queue_name!r}"
                 )
             }
+        self._emit_control_event(
+            "dead_letter_requeued",
+            queue=queue_name,
+            item_id=item_id,
+            requeued=requeued,
+            identity=principal.identity,
+        )
+        logger.info(
+            "Dead-letter requeued: item=%s queue=%s identity=%s",
+            item_id,
+            queue_name,
+            principal.identity,
+        )
         return 200, {"status": "requeued", "requeued": requeued}
 
     def requeue_dead_letter_bulk(
@@ -662,10 +758,25 @@ class ServeApp:
         token_header: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """``POST /queues/{name}/requeue`` — requeue all DeadLetter items."""
-        denied = self._auth_denial(SCOPE_ADMIN, authorization_header, token_header)
+        principal, denied = self._authorize_principal(
+            SCOPE_ADMIN, authorization_header, token_header, queue_name=queue_name
+        )
         if denied is not None:
             return denied
+        assert principal is not None  # invariant: set whenever denied is None
         requeued = self.store.requeue_dead_letter(queue_name, item_id=None)
+        self._emit_control_event(
+            "dead_letter_requeued",
+            queue=queue_name,
+            requeued=requeued,
+            identity=principal.identity,
+        )
+        logger.info(
+            "Dead-letter bulk requeue: queue=%s requeued=%d identity=%s",
+            queue_name,
+            requeued,
+            principal.identity,
+        )
         return 200, {"status": "requeued", "requeued": requeued}
 
     def diagnose_item(
@@ -683,9 +794,12 @@ class ServeApp:
         artifact next to the run logs (propose-only; applying is a
         Studio-side action).
         """
-        denied = self._auth_denial(SCOPE_ADMIN, authorization_header, token_header)
+        principal, denied = self._authorize_principal(
+            SCOPE_ADMIN, authorization_header, token_header, queue_name=queue_name
+        )
         if denied is not None:
             return denied
+        assert principal is not None  # invariant: set whenever denied is None
         if not self.runs_supported:
             return self._runs_unsupported()
         try:
@@ -722,6 +836,19 @@ class ServeApp:
         artifact = save_diagnosis_artifact(
             diagnosis, self.config.resolved_logs_dir(), item_id=item_id
         )
+        self._emit_control_event(
+            "item_diagnosed",
+            queue=queue_name,
+            item_id=item_id,
+            artifact=str(artifact),
+            identity=principal.identity,
+        )
+        logger.info(
+            "Item diagnosed: item=%s queue=%s identity=%s",
+            item_id,
+            queue_name,
+            principal.identity,
+        )
         return 200, {
             "status": "diagnosed",
             "item_id": item_id,
@@ -738,7 +865,9 @@ class ServeApp:
         token_header: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """``GET /queues/{name}/items/{id}/diagnosis`` — read the artifact."""
-        denied = self._auth_denial(SCOPE_READ, authorization_header, token_header)
+        _principal, denied = self._authorize_principal(
+            SCOPE_READ, authorization_header, token_header, queue_name=queue_name
+        )
         if denied is not None:
             return denied
         diagnosis = load_diagnosis_artifact(
@@ -828,6 +957,17 @@ def make_handler(app: ServeApp) -> type[BaseHTTPRequestHandler]:
         def _client_ip(self) -> str:
             """Source IP for the per-IP auth-failure rate limiter."""
             return self.client_address[0] if self.client_address else "unknown"
+
+        def _soft_principal(self) -> TokenPrincipal | None:
+            """Resolve the bearer token without touching the failure limiter."""
+            provided: str | None = None
+            auth_header = self.headers.get("Authorization")
+            if auth_header:
+                scheme, _, credential = auth_header.partition(" ")
+                provided = credential.strip() if scheme.lower() == "bearer" else None
+            if provided is None:
+                provided = self.headers.get("X-Auth-Token")
+            return app.tokens.authenticate(provided) if provided else None
 
         def _auth_error(
             self, required_scope: str
@@ -922,25 +1062,20 @@ def make_handler(app: ServeApp) -> type[BaseHTTPRequestHandler]:
                 # (issue #908). The soft detection below never touches
                 # the failure limiter, so unauthenticated LB probes are
                 # never throttled.
-                authenticated = True
+                principal: TokenPrincipal | None = None
                 if app.config.require_auth_health:
                     denied = self._auth_error(SCOPE_READ)
                     if denied is not None:
                         self._send_json(*denied)
                         return
+                    principal = self._soft_principal()
                 else:
-                    provided = None
-                    auth_header = self.headers.get("Authorization")
-                    if auth_header:
-                        scheme, _, credential = auth_header.partition(" ")
-                        provided = (
-                            credential.strip() if scheme.lower() == "bearer" else None
-                        )
-                    if provided is None:
-                        provided = self.headers.get("X-Auth-Token")
-                    authenticated = bool(provided and app.tokens.lookup(provided))
+                    principal = self._soft_principal()
+                authenticated = principal is not None
                 payload = (
-                    app.health_payload(authenticated)
+                    app.health_payload(
+                        authenticated, principal.identity if principal else None
+                    )
                     if path == "/healthz"
                     else app.metrics_payload(authenticated)
                 )
