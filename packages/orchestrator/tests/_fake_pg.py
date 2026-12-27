@@ -26,6 +26,7 @@ class FakePgDatabase:
         self.runners: dict[str, dict[str, Any]] = {}
         self.schedules: dict[str, dict[str, Any]] = {}
         self.schedule_state: dict[str, Any] = {}
+        self.policies: dict[str, dict[str, Any]] = {}
         self.advisory_locks: dict[int, int] = {}
         self.sessions: dict[int, FakePgConnection] = {}
         self._next_session = 0
@@ -126,6 +127,11 @@ class FakePgCursor:
         if norm.startswith("CREATE TABLE IF NOT EXISTS orchestrator_schedule_state"):
             with db.lock:
                 db.tables.add("orchestrator_schedule_state")
+            return
+
+        if norm.startswith("CREATE TABLE IF NOT EXISTS orchestrator_policies"):
+            with db.lock:
+                db.tables.add("orchestrator_policies")
             return
 
         if norm.startswith("CREATE INDEX IF NOT EXISTS idx_orchestrator_runners"):
@@ -283,6 +289,43 @@ class FakePgCursor:
                     self._rowcount = 1
                 else:
                     self._rowcount = 0
+            return
+
+        if norm.startswith("INSERT INTO orchestrator_policies"):
+            name, manifest, updated_at = args
+            with db.lock:
+                assert "orchestrator_policies" in db.tables, "policies not migrated"
+                existing = db.policies.get(name)
+                db.policies[name] = {
+                    "name": name,
+                    "manifest": manifest,
+                    "version": (existing["version"] + 1) if existing else 1,
+                    "updated_at": updated_at,
+                }
+                self._rowcount = 1
+            return
+
+        if norm.startswith("SELECT name, manifest, version, updated_at"):
+            with db.lock:
+                rows = sorted(db.policies.values(), key=lambda r: r["name"])
+            if "WHERE name = %s" in norm:
+                rows = [r for r in rows if r["name"] == args[0]]
+            else:
+                assert "ORDER BY name ASC" in norm
+            self._result = [
+                (r["name"], r["manifest"], r["version"], r["updated_at"]) for r in rows
+            ]
+            return
+
+        if norm.startswith("DELETE FROM orchestrator_policies WHERE name = %s"):
+            with db.lock:
+                removed = db.policies.pop(args[0], None) is not None
+                self._rowcount = 1 if removed else 0
+            return
+
+        if norm == "SELECT COUNT(*) FROM orchestrator_policies":
+            with db.lock:
+                self._result = [(len(db.policies),)]
             return
 
         raise AssertionError(f"unsupported SQL shape: {norm}")

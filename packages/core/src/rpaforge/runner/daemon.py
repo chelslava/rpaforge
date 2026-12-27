@@ -14,11 +14,15 @@ from typing import Any
 
 from rpaforge.cli.run import load_diagram
 from rpaforge.config import get_runs_dir
-from rpaforge.core.policy import Policy, load_policy_file
+from rpaforge.core.policy import Policy
 from rpaforge.observability import otel
 from rpaforge.queues.models import QueueItemStatus
 from rpaforge.queues.sqlite_store import SQLiteQueueStore
 from rpaforge.runner.logging import EventLogger, TeeEventLogger
+from rpaforge.runner.policy_registry import (
+    PolicyRegistryClient,
+    resolve_policy_reference,
+)
 from rpaforge.runner.supervisor import ProcessSupervisor, SupervisorConfig
 
 
@@ -76,9 +80,11 @@ class QueueTaskItem:
     diagram_path: str
     variables: dict[str, Any]
     priority: str = "Normal"
-    #: Optional per-item permission policy manifest path (issue #844); the
-    #: daemon-level default applies when unset.
+    #: Optional per-item permission policy path or registry name (issues #844/#927);
+    #: the daemon-level default applies when unset.
     policy_path: str | None = None
+    #: Policy manifest content injected by serve after resolving a registry name.
+    policy_manifest: dict[str, Any] | None = None
 
 
 class QueueBackend:
@@ -131,6 +137,7 @@ class StoreBackedQueue(QueueBackend):
             policy_path=raw_policy
             if isinstance(raw_policy, str) and raw_policy
             else None,
+            policy_manifest=raw_policy if isinstance(raw_policy, dict) else None,
         )
 
     def mark_completed(self, item_id: str, output: Any = None) -> None:
@@ -211,6 +218,7 @@ class RunnerDaemon:
         policy: Policy | None = None,
         logs_dir: Path | str | None = None,
         heartbeat: Any | None = None,
+        policy_client: PolicyRegistryClient | None = None,
     ) -> None:
         self.queue_name = queue_name
         self.backend = backend or SQLiteEmbeddedQueue()
@@ -251,6 +259,7 @@ class RunnerDaemon:
         #: Optional :class:`rpaforge.runner.orchestrator_client.RunnerHeartbeat`
         #: (issue #924); ``None`` keeps the daemon byte-identical to pre-#924.
         self.heartbeat = heartbeat
+        self.policy_client = policy_client
 
     def wake(self) -> None:
         """Interrupt the idle sleep (listener callback for NOTIFY delivery)."""
@@ -466,8 +475,12 @@ class RunnerDaemon:
             with self._supervisors_lock:
                 self._active_supervisors[item.item_id] = supervisor
             policy = self.policy
-            if item.policy_path:
-                policy = load_policy_file(item.policy_path)
+            if item.policy_manifest is not None:
+                policy = resolve_policy_reference(item.policy_manifest)
+            elif item.policy_path:
+                policy = resolve_policy_reference(
+                    item.policy_path, client=self.policy_client
+                )
             var_overrides = [f"{k}={v}" for k, v in item.variables.items()]
             code, payload = supervisor.execute(
                 loaded, values=var_overrides, policy=policy

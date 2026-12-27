@@ -131,6 +131,16 @@ class OrchestratorControlPlane:
                         )
                         """
                     )
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS orchestrator_policies (
+                            name VARCHAR(128) PRIMARY KEY,
+                            manifest TEXT NOT NULL,
+                            version BIGINT NOT NULL DEFAULT 1,
+                            updated_at TIMESTAMPTZ NOT NULL
+                        )
+                        """
+                    )
                 conn.commit()
         except Exception as exc:
             if conn is not None and not isinstance(self.dsn_or_connection, str):
@@ -414,6 +424,112 @@ class OrchestratorControlPlane:
             else:
                 conn.rollback()
         return claimed
+
+    def upsert_policy(
+        self,
+        *,
+        name: str,
+        manifest: dict[str, Any],
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Insert or replace one named policy, incrementing ``version``."""
+        ts = now or datetime.now(timezone.utc)
+        rendered = json.dumps(manifest, ensure_ascii=False, sort_keys=True)
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO orchestrator_policies
+                        (name, manifest, version, updated_at)
+                    VALUES (%s, %s, 1, %s)
+                    ON CONFLICT (name) DO UPDATE
+                    SET manifest = EXCLUDED.manifest,
+                        version = orchestrator_policies.version + 1,
+                        updated_at = EXCLUDED.updated_at
+                    """,
+                    (name, rendered, ts),
+                )
+                cur.execute(
+                    """
+                    SELECT name, manifest, version, updated_at
+                    FROM orchestrator_policies
+                    WHERE name = %s
+                    """,
+                    (name,),
+                )
+                row = cur.fetchone()
+            conn.commit()
+        assert row is not None
+        return self._policy_doc(row)
+
+    def get_policy(self, name: str) -> dict[str, Any] | None:
+        """Fetch one named policy record, or ``None`` when absent."""
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT name, manifest, version, updated_at
+                    FROM orchestrator_policies
+                    WHERE name = %s
+                    """,
+                    (name,),
+                )
+                row = cur.fetchone()
+            if isinstance(self.dsn_or_connection, str):
+                conn.rollback()
+        return None if row is None else self._policy_doc(row)
+
+    def list_policies(self) -> list[dict[str, Any]]:
+        """All registered policies ordered by name."""
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT name, manifest, version, updated_at
+                    FROM orchestrator_policies
+                    ORDER BY name ASC
+                    """
+                )
+                rows = cur.fetchall()
+            if isinstance(self.dsn_or_connection, str):
+                conn.rollback()
+        return [self._policy_doc(row) for row in rows]
+
+    def delete_policy(self, name: str) -> bool:
+        """Delete one named policy; returns ``True`` when it existed."""
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM orchestrator_policies WHERE name = %s", (name,)
+                )
+                removed = bool(cur.rowcount > 0)
+            conn.commit()
+        return removed
+
+    def policy_count(self) -> int:
+        """Number of named policies in the registry."""
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM orchestrator_policies")
+                row = cur.fetchone()
+            if isinstance(self.dsn_or_connection, str):
+                conn.rollback()
+        return int(row[0]) if row else 0
+
+    @staticmethod
+    def _policy_doc(row: Any) -> dict[str, Any]:
+        name, raw_manifest, version, updated_at = row
+        manifest = (
+            json.loads(raw_manifest)
+            if isinstance(raw_manifest, str)
+            else dict(raw_manifest)
+        )
+        return {
+            "name": str(name),
+            "manifest": manifest,
+            "version": int(version),
+            "updated_at": _iso(updated_at),
+        }
 
     @staticmethod
     def _schedule_doc(row: Any) -> dict[str, Any]:

@@ -52,6 +52,14 @@ from rpaforge.diagnosis.engine import (
 from rpaforge.observability import otel
 from rpaforge.queues.sqlite_store import SQLiteQueueStore
 from rpaforge.runner.logging import EventLogger
+from rpaforge.runner.policy_registry import (
+    PolicyRegistryClient,
+    PolicyRegistryClientConfig,
+    PolicyRegistryError,
+    PolicyRegistryUnavailableError,
+    is_policy_registry_name,
+    policy_manifest_dict,
+)
 from rpaforge.runner.serve_security import (
     SCOPE_ADMIN,
     SCOPE_READ,
@@ -144,6 +152,13 @@ class ServeConfig:
     #: resolves the client lazily from ``RPAFORGE_LLM_*`` env on first use.
     #: Tests inject a factory returning a scripted fake client.
     diagnosis_client_factory: Any | None = field(default=None, repr=False)
+    #: Fleet policy registry on the orchestrator (issue #927). Both optional:
+    #: without them X-RPAForge-Policy continues to name a local manifest file.
+    orchestrator_url: str | None = None
+    orchestrator_token: str | None = None
+    policy_client: PolicyRegistryClient | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def resolved_logs_dir(self) -> Path:
         """The per-run log directory, resolved lazily."""
@@ -172,6 +187,14 @@ class ServeApp:
             config.auth_max_failures, config.auth_refill_per_minute
         )
         self._started_monotonic = time.monotonic()
+        self.policy_client = config.policy_client
+        if self.policy_client is None and config.orchestrator_url:
+            self.policy_client = PolicyRegistryClient(
+                PolicyRegistryClientConfig(
+                    url=config.orchestrator_url,
+                    token=config.orchestrator_token,
+                )
+            )
 
     # -- GET ---------------------------------------------------------------
 
@@ -208,6 +231,34 @@ class ServeApp:
             "queue": self.config.queue_name,
             "stats": self.store.get_queue_stats(self.config.queue_name),
         }
+
+    def policies_payload(
+        self,
+        authorization_header: str | None = None,
+        token_header: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """``GET /policies`` — read-only policy registry list for Control Tower."""
+        denied = self._authorize(SCOPE_READ, authorization_header, token_header)
+        if denied is not None:
+            return denied
+        if self.policy_client is None:
+            return 501, {
+                "error": "policy registry requires --orchestrator on serve (issue #927)"
+            }
+        try:
+            policies = self.policy_client.list_policies()
+        except PolicyRegistryError as exc:
+            return 503, {"error": str(exc)}
+        summaries = [
+            {
+                "name": item.get("name"),
+                "version": item.get("version"),
+                "updated_at": item.get("updated_at"),
+            }
+            for item in policies
+            if item.get("name")
+        ]
+        return 200, {"source": "orchestrator", "policies": summaries}
 
     # -- POST /trigger -----------------------------------------------------
 
@@ -336,12 +387,46 @@ class ServeApp:
             "diagram_path": diagram_path,
             "variables": dict(variables),
         }
-        if policy_header is not None and policy_header.strip():
-            try:
-                load_policy_file(policy_header.strip())
-            except (OSError, PolicyConfigError, ValueError) as exc:
-                return 400, {"error": f"invalid policy manifest: {exc}"}
-            payload["policy"] = policy_header.strip()
+        body_policy = body.get("policy")
+        if body_policy is not None and (
+            not isinstance(body_policy, str) or not body_policy.strip()
+        ):
+            return 400, {
+                "error": "'policy' must be a non-empty string (policy registry name or manifest path)"
+            }
+        header_ref = (
+            policy_header.strip() if policy_header and policy_header.strip() else None
+        )
+        body_ref = body_policy.strip() if isinstance(body_policy, str) else None
+        if header_ref and body_ref and header_ref != body_ref:
+            return 400, {
+                "error": "X-RPAForge-Policy header conflicts with body 'policy'"
+            }
+        policy_ref = header_ref or body_ref
+        if policy_ref:
+            if is_policy_registry_name(policy_ref):
+                if self.policy_client is None:
+                    return 503, {
+                        "error": (
+                            f"policy {policy_ref!r} is a registry name, but serve has "
+                            "no orchestrator configured (pass --orchestrator / "
+                            "--orchestrator-token or RPAFORGE_ORCHESTRATOR_URL / "
+                            "RPAFORGE_ORCHESTRATOR_TOKEN)"
+                        )
+                    }
+                try:
+                    resolved = self.policy_client.get_policy(policy_ref)
+                except PolicyRegistryUnavailableError as exc:
+                    return 503, {"error": str(exc)}
+                except (PolicyConfigError, ValueError) as exc:
+                    return 400, {"error": f"invalid policy manifest: {exc}"}
+                payload["policy"] = policy_manifest_dict(resolved)
+            else:
+                try:
+                    load_policy_file(policy_ref)
+                except (OSError, PolicyConfigError, ValueError) as exc:
+                    return 400, {"error": f"invalid policy manifest: {exc}"}
+                payload["policy"] = policy_ref
 
         item = self.store.add_item(
             self.config.queue_name,
@@ -1151,6 +1236,13 @@ def make_handler(app: ServeApp) -> type[BaseHTTPRequestHandler]:
                         self._send_json(status, payload)
                 else:
                     self._send_json(404, {"error": f"unknown path {path}"})
+                return
+            if path == "/policies":
+                status, payload = app.policies_payload(
+                    authorization_header=self.headers.get("Authorization"),
+                    token_header=self.headers.get("X-Auth-Token"),
+                )
+                self._send_json(status, payload)
                 return
             if path == "/schedules":
                 status, payload = app.schedules_payload(

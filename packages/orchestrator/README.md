@@ -59,6 +59,18 @@ explicitly (bearer tokens would cross the wire in clear text).
 - `DELETE /orchestrator/v1/schedules/{name}` — remove a schedule (`admin`
   scope; `404` when absent). `/schedules[/{name}]` is accepted as an alias
   for existing Control Tower clients.
+- `GET /orchestrator/v1/policies` — list named permission policies (`read`
+  scope, also available to `trigger`/`admin`). Alias: `GET /policies`.
+- `POST /orchestrator/v1/policies` and
+  `PUT /orchestrator/v1/policies/{name}` — create or update a policy (`admin`
+  scope). `version` starts at `1` and increments on update. Body is the
+  policy manifest (`filesystem`/`network`/`process`/`environment`) or
+  `{"name"?, "manifest": {...}}`.
+- `GET /orchestrator/v1/policies/{name}` — fetch one policy record (`trigger`
+  or `admin` scope, for runners); `404` when absent.
+- `DELETE /orchestrator/v1/policies/{name}` — remove a policy (`admin`
+  scope); `404` when absent. Policy mutations emit audit events with the
+  principal identity, and `GET /metrics` reports `policies.total`.
 
 Tokens come from `--token` (`RPAFORGE_ORCHESTRATOR_TOKEN`) and/or
 `--token-file` with one entry per line (`admin` | `trigger` | `read`;
@@ -102,6 +114,29 @@ Flags / env: `--orchestrator` (`RPAFORGE_ORCHESTRATOR_URL`),
 `--orchestrator-heartbeat-interval` (default `30s`). Without `--orchestrator`
 the daemon behaves exactly as before; heartbeat failures log a warning and
 retry without interrupting queue processing.
+
+### Named policy distribution
+
+`orchestrator_policies` (`name` → `manifest`, `version`, `updated_at`) removes
+the host-local-file assumption of `X-RPAForge-Policy` (ADR-008 block 3,
+issue #927). Manifests are validated with `rpaforge.core.policy.Policy.from_dict`
+— the same rules and error taxonomy as `load_policy_file`.
+
+- `serve` started with `--orchestrator <url>` and `--orchestrator-token`
+  (or `RPAFORGE_ORCHESTRATOR_URL` / `RPAFORGE_ORCHESTRATOR_TOKEN`) resolves a
+  registry **name** in `X-RPAForge-Policy` eagerly and enqueues the manifest
+  **dict** in `payload["policy"]`. Paths (`.json`/`.yaml`/`.yml`, slashes, or
+  leading `.`) keep the old local-file validation and string payload.
+  Unconfigured/unreachable orchestrator returns `503`; unknown or invalid
+  policy returns `400` and nothing is enqueued. `serve` also exposes
+  `GET /policies` (`read` scope, `501` when no registry is configured) for
+  Studio Control Tower's read-only policy picker on trigger.
+- A `daemon` given a queue item whose `payload["policy"]` is a bare registry
+  **name** fetches it from the same orchestrator connection settings. Fetches
+  use a bounded in-memory TTL cache (default `60s`); a cache miss or expired
+  entry while the orchestrator is unreachable marks the item failed **before**
+  any process execution starts (fail-closed). Inline manifest dicts (injected
+  by `serve`) and local file paths run without a registry fetch.
 
 ### Environment variables
 

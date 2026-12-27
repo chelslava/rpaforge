@@ -1702,6 +1702,8 @@
       "runNow": "运行…",
       "runFormPath": "运行器主机上的流程图路径",
       "runFormSubmit": "入队运行",
+      "policyLabel": "权限策略",
+      "policyNone": "默认策略",
       "triggerQueued": "已入队：{{itemId}}",
       "autoRefresh": "自动刷新",
       "autoRefreshOff": "自动刷新：关",

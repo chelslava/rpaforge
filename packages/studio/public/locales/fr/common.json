@@ -1701,6 +1701,8 @@
       "runNow": "Exécuter…",
       "runFormPath": "Chemin du diagramme sur l'hôte runner",
       "runFormSubmit": "Mettre en file",
+      "policyLabel": "Politique de permissions",
+      "policyNone": "Politique par défaut",
       "triggerQueued": "En file : {{itemId}}",
       "autoRefresh": "Actualisation auto",
       "autoRefreshOff": "Actualisation auto : non",

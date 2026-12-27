@@ -80,6 +80,10 @@ const resetStore = () => {
     queueItems: [],
     queueItemsLoading: false,
     queueItemsError: null,
+    policies: [],
+    policiesLoading: false,
+    policiesSupported: true,
+    policiesError: null,
   });
 };
 
@@ -220,6 +224,43 @@ describe('orchestratorStore', () => {
         body: { diagram_path: 'jobs/process.forge' },
       }),
     );
+  });
+
+  test('triggerRun includes the selected policy registry name (issue #927)', async () => {
+    useOrchestratorStore.setState({ activeConnectionId: 'conn-1' });
+    proxyMock.mockResolvedValueOnce(
+      jsonResponse({ status: 'queued', item_id: 'item-10', queue: 'jobs' }, 202),
+    );
+    await useOrchestratorStore.getState().triggerRun('jobs/a.forge', 'prod-strict');
+    expect(proxyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: 'POST',
+        path: '/trigger',
+        body: { diagram_path: 'jobs/a.forge', policy: 'prod-strict' },
+      }),
+    );
+  });
+
+  test('refreshPolicies loads names and handles serve without registry support', async () => {
+    useOrchestratorStore.setState({ activeConnectionId: 'conn-1' });
+    proxyMock.mockResolvedValueOnce(
+      jsonResponse({ policies: [{ name: 'prod-strict', version: 2 }] }),
+    );
+    await useOrchestratorStore.getState().refreshPolicies();
+    expect(proxyMock).toHaveBeenCalledWith(
+      expect.objectContaining({ method: 'GET', path: '/policies' }),
+    );
+    expect(useOrchestratorStore.getState().policies.map((p) => p.name)).toEqual([
+      'prod-strict',
+    ]);
+    expect(useOrchestratorStore.getState().policiesSupported).toBe(true);
+
+    proxyMock.mockResolvedValueOnce(
+      jsonResponse({ error: 'policy registry requires --orchestrator' }, 501),
+    );
+    await useOrchestratorStore.getState().refreshPolicies();
+    expect(useOrchestratorStore.getState().policiesSupported).toBe(false);
+    expect(useOrchestratorStore.getState().policiesError).toBeNull();
   });
 
   test('triggerRun rejects an empty diagram path without calling the proxy', async () => {

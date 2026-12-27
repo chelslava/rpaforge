@@ -1702,6 +1702,8 @@
       "runNow": "Ausführen…",
       "runFormPath": "Diagrammpfad auf dem Runner-Host",
       "runFormSubmit": "Lauf einreihen",
+      "policyLabel": "Berechtigungsrichtlinie",
+      "policyNone": "Standardrichtlinie",
       "triggerQueued": "Eingereiht: {{itemId}}",
       "autoRefresh": "Auto-Aktualisierung",
       "autoRefreshOff": "Auto-Aktualisierung: aus",

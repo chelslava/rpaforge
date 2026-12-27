@@ -1701,6 +1701,8 @@
       "runNow": "Run…",
       "runFormPath": "Diagram path on the runner host",
       "runFormSubmit": "Queue run",
+      "policyLabel": "Permission policy",
+      "policyNone": "Default policy",
       "triggerQueued": "Queued: {{itemId}}",
       "autoRefresh": "Auto-refresh",
       "autoRefreshOff": "Auto-refresh: off",

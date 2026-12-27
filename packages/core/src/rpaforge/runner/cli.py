@@ -34,6 +34,10 @@ from rpaforge.runner.orchestrator_client import (
     OrchestratorHeartbeatConfig,
     RunnerHeartbeat,
 )
+from rpaforge.runner.policy_registry import (
+    PolicyRegistryClient,
+    PolicyRegistryClientConfig,
+)
 from rpaforge.runner.serve import ServeConfig, serve
 from rpaforge.runner.supervisor import ProcessSupervisor, SupervisorConfig
 from rpaforge.runner.validator import validate_source
@@ -350,6 +354,25 @@ def _daemon_command(args: argparse.Namespace) -> int:
         event_logger.emit(
             "log_message", level="INFO", message="Postgres LISTEN wakeup enabled"
         )
+    orchestrator_url = (
+        getattr(args, "orchestrator", None)
+        or os.environ.get("RPAFORGE_ORCHESTRATOR_URL", "")
+    ).strip()
+    orchestrator_token = (
+        getattr(args, "orchestrator_token", None)
+        or os.environ.get("RPAFORGE_ORCHESTRATOR_TOKEN")
+        or None
+    )
+    policy_client = (
+        PolicyRegistryClient(
+            PolicyRegistryClientConfig(
+                url=orchestrator_url,
+                token=orchestrator_token,
+            )
+        )
+        if orchestrator_url
+        else None
+    )
     daemon = RunnerDaemon(
         queue_name=args.queue,
         backend=backend,
@@ -363,6 +386,7 @@ def _daemon_command(args: argparse.Namespace) -> int:
         listener=listener,
         policy=policy,
         heartbeat=heartbeat,
+        policy_client=policy_client,
     )
     return daemon.run()
 
@@ -529,6 +553,21 @@ def _serve_command(args: argparse.Namespace) -> int:
         except TokenConfigError as error:
             print(f"invalid --token-file: {error}", file=sys.stderr)
             return int(RunExitCode.CONFIGURATION_ERROR)
+    orchestrator_url = (
+        getattr(args, "orchestrator", None)
+        or os.environ.get("RPAFORGE_ORCHESTRATOR_URL", "")
+    ).strip()
+    orchestrator_token = (
+        getattr(args, "orchestrator_token", None)
+        or os.environ.get("RPAFORGE_ORCHESTRATOR_TOKEN")
+        or None
+    )
+    if orchestrator_token and not orchestrator_url:
+        print(
+            "--orchestrator-token requires --orchestrator (or RPAFORGE_ORCHESTRATOR_URL)",
+            file=sys.stderr,
+        )
+        return int(RunExitCode.CONFIGURATION_ERROR)
     config = ServeConfig(
         queue_name=args.queue,
         db_path=args.db_path,
@@ -547,6 +586,8 @@ def _serve_command(args: argparse.Namespace) -> int:
         event_logger=EventLogger(ndjson=args.ndjson, quiet=args.quiet),
         schedules_path=getattr(args, "schedules", None),
         logs_dir=getattr(args, "logs_dir", None),
+        orchestrator_url=orchestrator_url or None,
+        orchestrator_token=orchestrator_token,
     )
     if store is not None:
         return serve(config, store=store)
@@ -768,12 +809,12 @@ def create_parser() -> argparse.ArgumentParser:
     )
     daemon_parser.add_argument(
         "--orchestrator",
-        help="Fleet orchestrator base URL for runner registration/heartbeat "
-        "(env: RPAFORGE_ORCHESTRATOR_URL; issue #924)",
+        help="Fleet orchestrator base URL for runner registration/heartbeat and "
+        "named policy resolution (env: RPAFORGE_ORCHESTRATOR_URL; issues #924/#927)",
     )
     daemon_parser.add_argument(
         "--orchestrator-token",
-        help="Bearer token for orchestrator registration (trigger scope; "
+        help="Bearer token for orchestrator registration and policy fetch (trigger scope; "
         "env: RPAFORGE_ORCHESTRATOR_TOKEN — separate from RPAFORGE_SERVE_TOKEN)",
     )
     daemon_parser.add_argument(
@@ -853,6 +894,16 @@ def create_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Reject requests carrying an Origin header (strict "
         "cross-origin deny for browser-facing deployments, issue #908)",
+    )
+    serve_parser.add_argument(
+        "--orchestrator",
+        help="Fleet orchestrator base URL for named policy registry resolution "
+        "in X-RPAForge-Policy (env: RPAFORGE_ORCHESTRATOR_URL; issue #927)",
+    )
+    serve_parser.add_argument(
+        "--orchestrator-token",
+        help="Bearer token (trigger scope) for policy fetches from the orchestrator "
+        "(env: RPAFORGE_ORCHESTRATOR_TOKEN)",
     )
     serve_parser.add_argument(
         "--ndjson", action="store_true", help="Stream trigger events in NDJSON"

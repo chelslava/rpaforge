@@ -1747,6 +1747,8 @@
       "runNow": "Запустить…",
       "runFormPath": "Путь к диаграмме на хосте раннера",
       "runFormSubmit": "Поставить в очередь",
+      "policyLabel": "Политика прав доступа",
+      "policyNone": "Политика по умолчанию",
       "triggerQueued": "В очереди: {{itemId}}",
       "autoRefresh": "Автообновление",
       "autoRefreshOff": "Автообновление: выкл",

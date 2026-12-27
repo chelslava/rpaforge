@@ -162,6 +162,7 @@ Every endpoint below is Bearer-token authenticated with the same fail-closed mec
   - finished → `409`; unknown id → `404`.
 - `GET /schedules` — validated list of cron schedules (see section 3); only available when the server was started with `--schedules`, otherwise `501`.
 - `PUT /schedules/{name}` — validate and upsert one schedule into the schedules file; the daemon hot-reloads the file within one poll tick, so no daemon restart is needed. Body: the same fields as a schedules-file entry (`name` in the path must match `name` in the body when present). `400` on validation errors.
+- `GET /policies` — read-only list of policy summaries (`name`, `version`, `updated_at`) from the orchestrator policy registry when `serve` was started with `--orchestrator`; otherwise `501`. Requires `read` scope (or higher). Studio Control Tower uses this list for its trigger policy picker.
 
 ```bash
 TOKEN="Authorization: Bearer $RPAFORGE_SERVE_TOKEN"
@@ -443,3 +444,77 @@ curl -s -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" \
 When a daemon is started with both `--schedules` and `--orchestrator`, it logs
 a **deprecated-for-fleets** warning; single-host `daemon --schedules` without
 `--orchestrator` keeps its existing behavior.
+
+### Named policy registry & distribution (issue #927)
+
+`orchestrator_policies` stores validated permission-policy manifests
+(`filesystem` / `network` / `process` / `environment`) in the same PostgreSQL
+database as the queue. Manifest validation uses the exact `Policy.from_dict`
+rules and `PolicyConfigError` taxonomy as `load_policy_file`; `version` starts
+at `1` and increments on every update.
+
+Orchestrator endpoints:
+
+- `GET /orchestrator/v1/policies` (`read` scope; also accepted by `trigger` and
+  `admin`) — list policy records (`name`, `manifest`, `version`, `updated_at`).
+  Alias: `GET /policies`.
+- `POST /orchestrator/v1/policies` (`admin` scope) — create or replace a policy.
+  Body: either the manifest sections plus `"name"`, or
+  `{"name": "...", "manifest": {...}}`.
+- `PUT /orchestrator/v1/policies/{name}` (`admin` scope) — create or replace
+  `{name}`. Body is the manifest itself or `{"manifest": {...}}`.
+- `GET /orchestrator/v1/policies/{name}` (`trigger` or `admin` scope, for
+  runners) — fetch `{name, manifest, version, updated_at}`; `404` when absent.
+- `DELETE /orchestrator/v1/policies/{name}` (`admin` scope) — delete; `404`
+  when absent. Mutations emit `orchestrator_policy_upserted` /
+  `orchestrator_policy_deleted` audit events with the principal identity.
+
+`X-RPAForge-Policy` on `POST /trigger` now accepts **either a registry name
+(recommended) or a host-local path**:
+
+- **Path** (absolute/relative path with `/` or `\\`, `~`, leading `.`, or a
+  `.json` / `.yaml` / `.yml` suffix) behaves exactly as before: validated on
+  `serve` via `load_policy_file` and the path string is stored in
+  `payload["policy"]` (`400` if invalid).
+- **Registry name** (`1-128` chars `[A-Za-z0-9._-]`, starting alphanumeric, not
+  ending in `.json`/`.yaml`/`.yml`) is fetched eagerly by `serve` from the
+  orchestrator and stored as a validated manifest **dict** in
+  `payload["policy"]`, so the runner needs no local policy file and no
+  orchestrator round-trip at pickup time. Configure `serve` with
+  `--orchestrator <url>` and `--orchestrator-token <trigger-token>` (or
+  `RPAFORGE_ORCHESTRATOR_URL` / `RPAFORGE_ORCHESTRATOR_TOKEN`). `POST /trigger`
+  also accepts `"policy": "<name>"` in the JSON body (used by Studio Control
+  Tower); if both are set they must match. Unknown/invalid manifests return
+  `400`; unreachable/unconfigured orchestrator returns `503` and nothing is
+  enqueued.
+- **Direct queue payloads for `daemon`**: `payload["policy"]` may be an inline
+  manifest dict (from `serve`), a host-local path, or a bare registry name.
+  For a string name the daemon fetches `/policies/{name}` using
+  `--orchestrator` / `--orchestrator-token`. Successful fetches are cached in
+  memory for `60s` (`cache_ttl` on `PolicyRegistryClientConfig`); a cache miss
+  or expired entry with an unreachable orchestrator marks the item failed
+  **without starting the run** (fail-closed, never running without the policy).
+  If no orchestrator is configured, a string name also fails closed with a
+  configuration hint. Use `cache_ttl=0` via the client API for strict
+  per-run revalidation.
+
+```bash
+# 1. Register a policy on the orchestrator (admin)
+curl -s -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"network":{"egress":["api.example.com"],"deny_by_default":true}}' \
+  http://127.0.0.1:8770/orchestrator/v1/policies/prod-egress
+
+# 2. Serve and daemon both know the orchestrator (trigger-scoped token)
+rpaforge-runner serve --queue jobs --backend postgres --pg-dsn "$PG_DSN" \
+  --orchestrator http://127.0.0.1:8770 --orchestrator-token "$TRIGGER_TOKEN"
+rpaforge-runner daemon --queue jobs --backend postgres --pg-dsn "$PG_DSN" \
+  --orchestrator http://127.0.0.1:8770 --orchestrator-token "$TRIGGER_TOKEN"
+
+# 3. Trigger by registry name — no policy file on the runner host
+curl -X POST -H "Authorization: Bearer $RPAFORGE_SERVE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "X-RPAForge-Policy: prod-egress" \
+  -d '{"diagram_path":"processes/invoice.process"}' \
+  http://127.0.0.1:8765/trigger
+```

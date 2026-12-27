@@ -105,10 +105,14 @@ const RunsTab: React.FC = () => {
   const runDetail = useOrchestratorStore((s) => s.runDetail);
   const runDetailLoading = useOrchestratorStore((s) => s.runDetailLoading);
   const triggerRun = useOrchestratorStore((s) => s.triggerRun);
+  const policies = useOrchestratorStore((s) => s.policies);
+  const policiesSupported = useOrchestratorStore((s) => s.policiesSupported);
+  const refreshPolicies = useOrchestratorStore((s) => s.refreshPolicies);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [runFormOpen, setRunFormOpen] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState<'off' | '5' | '15'>('off');
   const [diagramPath, setDiagramPath] = useState('');
+  const [policyName, setPolicyName] = useState('');
   const [triggering, setTriggering] = useState(false);
   const [triggerError, setTriggerError] = useState<string | null>(null);
   const [queuedItemId, setQueuedItemId] = useState<string | null>(null);
@@ -129,13 +133,22 @@ const RunsTab: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [autoRefresh, refreshRuns]);
 
+  useEffect(() => {
+    if (runFormOpen) {
+      void refreshPolicies();
+    }
+  }, [runFormOpen, refreshPolicies]);
+
   const handleTrigger = async () => {
     setTriggering(true);
     setTriggerError(null);
     try {
-      const result = await triggerRun(diagramPath);
+      const result = selectedPolicy
+        ? await triggerRun(diagramPath, selectedPolicy)
+        : await triggerRun(diagramPath);
       setQueuedItemId(result.item_id);
       setDiagramPath('');
+      setPolicyName('');
       void refreshRuns();
     } catch (error) {
       setTriggerError(error instanceof Error ? error.message : 'trigger failed');
@@ -145,6 +158,9 @@ const RunsTab: React.FC = () => {
   };
 
   const steps = useMemo(() => runDetail?.steps ?? [], [runDetail]);
+  const selectedPolicy = policies.some((policy) => policy.name === policyName)
+    ? policyName
+    : '';
 
   return (
     <div className="flex h-full gap-4">
@@ -201,7 +217,7 @@ const RunsTab: React.FC = () => {
         </div>
         {runFormOpen && (
           <form
-            className="mb-2 flex items-center gap-2"
+            className="mb-2 flex flex-wrap items-center gap-2"
             onSubmit={(event) => {
               event.preventDefault();
               void handleTrigger();
@@ -215,6 +231,22 @@ const RunsTab: React.FC = () => {
               data-testid="orchestrator-run-path-input"
               className="min-w-0 flex-1 rounded border border-ui-border bg-ui-surface px-2 py-1 text-xs text-ui-text"
             />
+            {policiesSupported && (
+              <select
+                value={selectedPolicy}
+                onChange={(event) => setPolicyName(event.target.value)}
+                aria-label={t('orchestrator.runs.policyLabel')}
+                data-testid="orchestrator-run-policy-select"
+                className="rounded border border-ui-border bg-ui-surface px-2 py-1 text-xs text-ui-text"
+              >
+                <option value="">{t('orchestrator.runs.policyNone')}</option>
+                {policies.map((policy) => (
+                  <option key={policy.name} value={policy.name}>
+                    {policy.name}
+                  </option>
+                ))}
+              </select>
+            )}
             <button
               type="submit"
               data-testid="orchestrator-run-submit"

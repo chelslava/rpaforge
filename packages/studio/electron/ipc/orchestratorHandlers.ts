@@ -32,6 +32,7 @@ const ALLOWED_PATH_PREFIXES = [
   '/metrics',
   '/runs',
   '/schedules',
+  '/policies',
   '/trigger',
   '/queues',
 ] as const;

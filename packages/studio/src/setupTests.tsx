@@ -56,6 +56,8 @@ const TRANSLATIONS: Record<string, string> = {
   'orchestrator.runs.autoRefresh15': 'Every 15 s',
   'orchestrator.runs.runFormPath': 'Diagram path on the runner host',
   'orchestrator.runs.runFormSubmit': 'Queue run',
+  'orchestrator.runs.policyLabel': 'Permission policy',
+  'orchestrator.runs.policyNone': 'Default policy',
   'orchestrator.runs.triggerQueued': 'Queued: {{itemId}}',
   'orchestrator.runs.logTitle': 'Logs',
   'orchestrator.runs.logMissing': 'No log file for this run yet.',

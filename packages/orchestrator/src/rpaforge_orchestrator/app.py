@@ -19,13 +19,19 @@ import logging
 import math
 import ssl
 import time
+import urllib.parse
 import uuid
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from rpaforge.core.policy import Policy, PolicyConfigError
 from rpaforge.runner.logging import EventLogger
+from rpaforge.runner.policy_registry import (
+    policy_manifest_dict,
+    validate_policy_name,
+)
 from rpaforge.runner.schedules import ScheduleConfigError, parse_schedule_entry
 from rpaforge.runner.serve_security import (
     SCOPE_ADMIN,
@@ -191,6 +197,10 @@ class OrchestratorApp:
             }
         except Exception as exc:  # noqa: BLE001 - metrics must still answer
             schedules = {"total": 0, "error": f"{exc.__class__.__name__}: {exc}"}
+        try:
+            policies: dict[str, Any] = {"total": self.control_plane.policy_count()}
+        except Exception as exc:  # noqa: BLE001 - metrics must still answer
+            policies = {"total": 0, "error": f"{exc.__class__.__name__}: {exc}"}
         return {
             "service": "rpaforge-orchestrator",
             "version": __version__,
@@ -198,6 +208,7 @@ class OrchestratorApp:
             "leader": self._leader_snapshot(),
             "runners": runners,
             "schedules": schedules,
+            "policies": policies,
         }
 
     def schedules_payload(
@@ -315,6 +326,121 @@ class OrchestratorApp:
                 identity=principal.identity,
             )
         return 200, {"status": "deleted", "name": name}
+
+    def policies_payload(
+        self,
+        authorization_header: str | None = None,
+        token_header: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """``GET /orchestrator/v1/policies`` — list registry policies (read scope)."""
+        denied = self._authorize(SCOPE_READ, authorization_header, token_header)
+        if denied is not None:
+            return denied
+        policies = self.control_plane.list_policies()
+        return 200, {
+            "source": "orchestrator",
+            "policies": policies,
+            "total": len(policies),
+        }
+
+    def policy_payload(
+        self,
+        name: str,
+        authorization_header: str | None = None,
+        token_header: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """``GET /orchestrator/v1/policies/{name}`` — fetch manifest (trigger scope)."""
+        denied = self._authorize(SCOPE_TRIGGER, authorization_header, token_header)
+        if denied is not None:
+            return denied
+        try:
+            canonical = validate_policy_name(urllib.parse.unquote(name))
+        except PolicyConfigError as exc:
+            return 400, {"error": str(exc)}
+        record = self.control_plane.get_policy(canonical)
+        if record is None:
+            return 404, {"error": f"policy {canonical!r} not found"}
+        return 200, record
+
+    def put_policy(
+        self,
+        name: str | None,
+        body: dict[str, Any],
+        authorization_header: str | None = None,
+        token_header: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Create or update a named policy in ``orchestrator_policies`` (admin)."""
+        principal, denied = self._authorize_principal(
+            SCOPE_ADMIN, authorization_header, token_header
+        )
+        if denied is not None:
+            return denied
+        assert principal is not None  # invariant: set whenever denied is None
+        raw_path_name = urllib.parse.unquote(name) if name is not None else None
+        try:
+            canonical = validate_policy_name(
+                raw_path_name if raw_path_name is not None else body.get("name")
+            )
+        except PolicyConfigError as exc:
+            return 400, {"error": str(exc)}
+        body_name = body.get("name")
+        if body_name is not None and (
+            not isinstance(body_name, str) or body_name.strip() != canonical
+        ):
+            return 400, {
+                "error": f"path name {canonical!r} does not match body name {body_name!r}"
+            }
+        if "manifest" in body:
+            extra = set(body) - {"name", "manifest"}
+            if extra:
+                return 400, {
+                    "error": f"unexpected fields alongside 'manifest': {sorted(extra)}"
+                }
+            raw_manifest = body["manifest"]
+        else:
+            raw_manifest = {k: v for k, v in body.items() if k != "name"}
+        try:
+            policy = Policy.from_dict(raw_manifest)
+        except PolicyConfigError as exc:
+            return 400, {"error": f"invalid policy manifest: {exc}"}
+        saved = self.control_plane.upsert_policy(
+            name=canonical, manifest=policy_manifest_dict(policy)
+        )
+        if self.config.event_logger is not None:
+            self.config.event_logger.emit(
+                "orchestrator_policy_upserted",
+                policy=canonical,
+                version=saved["version"],
+                identity=principal.identity,
+            )
+        return 200, {"status": "ok", "policy": saved}
+
+    def delete_policy(
+        self,
+        name: str,
+        authorization_header: str | None = None,
+        token_header: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """``DELETE /orchestrator/v1/policies/{name}`` (admin scope)."""
+        principal, denied = self._authorize_principal(
+            SCOPE_ADMIN, authorization_header, token_header
+        )
+        if denied is not None:
+            return denied
+        assert principal is not None  # invariant: set whenever denied is None
+        try:
+            canonical = validate_policy_name(urllib.parse.unquote(name))
+        except PolicyConfigError as exc:
+            return 400, {"error": str(exc)}
+        if not self.control_plane.delete_policy(canonical):
+            return 404, {"error": f"policy {canonical!r} not found"}
+        if self.config.event_logger is not None:
+            self.config.event_logger.emit(
+                "orchestrator_policy_deleted",
+                policy=canonical,
+                identity=principal.identity,
+            )
+        return 200, {"status": "deleted", "name": canonical}
 
     def register_runner(
         self,
@@ -593,6 +719,36 @@ def make_handler(app: OrchestratorApp) -> type[BaseHTTPRequestHandler]:
             if path in ("/healthz", "/metrics"):
                 self._health_or_metrics(path)
                 return
+            if path in ("/orchestrator/v1/policies", "/policies"):
+                denied = self._auth_error(SCOPE_READ)
+                if denied is not None:
+                    status, payload, headers = denied
+                    self._send_json(status, payload, headers)
+                    return
+                status, payload = app.policies_payload(
+                    authorization_header=self.headers.get("Authorization"),
+                    token_header=self.headers.get("X-Auth-Token"),
+                )
+                self._send_json(status, payload)
+                return
+            for prefix in ("/orchestrator/v1/policies/", "/policies/"):
+                if path.startswith(prefix):
+                    name = path[len(prefix) :].strip("/")
+                    if not name or "/" in name:
+                        self._send_json(404, {"error": f"unknown path {path}"})
+                        return
+                    denied = self._auth_error(SCOPE_TRIGGER)
+                    if denied is not None:
+                        status, payload, headers = denied
+                        self._send_json(status, payload, headers)
+                        return
+                    status, payload = app.policy_payload(
+                        name,
+                        authorization_header=self.headers.get("Authorization"),
+                        token_header=self.headers.get("X-Auth-Token"),
+                    )
+                    self._send_json(status, payload)
+                    return
             denied = self._auth_error(SCOPE_READ)
             if denied is not None:
                 status, payload, headers = denied
@@ -639,6 +795,23 @@ def make_handler(app: OrchestratorApp) -> type[BaseHTTPRequestHandler]:
             if path in ("/healthz", "/metrics"):
                 self._send_json(405, {"error": "method not allowed"})
                 return
+            if path in ("/orchestrator/v1/policies", "/policies"):
+                denied = self._auth_error(SCOPE_ADMIN)
+                if denied is not None:
+                    status, payload, headers = denied
+                    self._send_json(status, payload, headers)
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    return
+                status, payload = app.put_policy(
+                    None,
+                    body,
+                    authorization_header=self.headers.get("Authorization"),
+                    token_header=self.headers.get("X-Auth-Token"),
+                )
+                self._send_json(status, payload)
+                return
             if path == "/orchestrator/v1/register":
                 denied = self._auth_error(SCOPE_TRIGGER)
                 if denied is not None:
@@ -682,7 +855,12 @@ def make_handler(app: OrchestratorApp) -> type[BaseHTTPRequestHandler]:
             if self._cross_origin_denied():
                 self._send_json(403, {"error": "cross-origin requests are denied"})
                 return
-            for prefix in ("/orchestrator/v1/schedules/", "/schedules/"):
+            for prefix in (
+                "/orchestrator/v1/schedules/",
+                "/schedules/",
+                "/orchestrator/v1/policies/",
+                "/policies/",
+            ):
                 if path.startswith(prefix):
                     name = path[len(prefix) :].strip("/")
                     if not name or "/" in name:
@@ -695,6 +873,15 @@ def make_handler(app: OrchestratorApp) -> type[BaseHTTPRequestHandler]:
                         return
                     body = self._read_json_body()
                     if body is None:
+                        return
+                    if "/policies/" in prefix:
+                        status, payload = app.put_policy(
+                            name,
+                            body,
+                            authorization_header=self.headers.get("Authorization"),
+                            token_header=self.headers.get("X-Auth-Token"),
+                        )
+                        self._send_json(status, payload)
                         return
                     status, payload = app.put_schedule(
                         name,
@@ -716,7 +903,12 @@ def make_handler(app: OrchestratorApp) -> type[BaseHTTPRequestHandler]:
             if self._cross_origin_denied():
                 self._send_json(403, {"error": "cross-origin requests are denied"})
                 return
-            for prefix in ("/orchestrator/v1/schedules/", "/schedules/"):
+            for prefix in (
+                "/orchestrator/v1/schedules/",
+                "/schedules/",
+                "/orchestrator/v1/policies/",
+                "/policies/",
+            ):
                 if path.startswith(prefix):
                     name = path[len(prefix) :].strip("/")
                     if not name or "/" in name:
@@ -727,11 +919,18 @@ def make_handler(app: OrchestratorApp) -> type[BaseHTTPRequestHandler]:
                         status, payload, headers = denied
                         self._send_json(status, payload, headers)
                         return
-                    status, payload = app.delete_schedule(
-                        name,
-                        authorization_header=self.headers.get("Authorization"),
-                        token_header=self.headers.get("X-Auth-Token"),
-                    )
+                    if "/policies/" in prefix:
+                        status, payload = app.delete_policy(
+                            name,
+                            authorization_header=self.headers.get("Authorization"),
+                            token_header=self.headers.get("X-Auth-Token"),
+                        )
+                    else:
+                        status, payload = app.delete_schedule(
+                            name,
+                            authorization_header=self.headers.get("Authorization"),
+                            token_header=self.headers.get("X-Auth-Token"),
+                        )
                     self._send_json(status, payload)
                     return
             denied = self._auth_error(SCOPE_READ)

@@ -48,6 +48,12 @@ export interface ServeSchedule {
   last_enqueued?: string | null;
 }
 
+export interface ServePolicySummary {
+  name: string;
+  version?: number;
+  updated_at?: string | null;
+}
+
 export interface ServeMetrics {
   queue: string;
   queue_backend?: string;
@@ -156,6 +162,10 @@ interface OrchestratorState {
   queueItemsLoading: boolean;
   queueItemsError: string | null;
   itemDiagnoses: Record<string, QueuedItemDiagnosis | null>;
+  policies: ServePolicySummary[];
+  policiesLoading: boolean;
+  policiesSupported: boolean;
+  policiesError: string | null;
 
   loadConnections: () => Promise<void>;
   addConnection: (input: { name: string; baseUrl: string; token?: string }) => Promise<void>;
@@ -173,7 +183,8 @@ interface OrchestratorState {
   fetchRunDetail: (itemId: string) => Promise<void>;
   fetchLogs: (itemId: string, tail?: number) => Promise<LogTailResult>;
   cancelRun: (itemId: string) => Promise<'cancelled' | 'cancel_requested'>;
-  triggerRun: (diagramPath: string) => Promise<{ item_id: string; queue: string }>;
+  triggerRun: (diagramPath: string, policyName?: string) => Promise<{ item_id: string; queue: string }>;
+  refreshPolicies: () => Promise<void>;
   refreshSchedules: () => Promise<void>;
   upsertSchedule: (name: string, body: Partial<ServeSchedule> & { cron: string; diagram_path: string }) => Promise<void>;
   deleteSchedule: (name: string) => Promise<void>;
@@ -222,6 +233,10 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
   queueItemsLoading: false,
   queueItemsError: null,
   itemDiagnoses: {},
+  policies: [],
+  policiesLoading: false,
+  policiesSupported: true,
+  policiesError: null,
 
   loadConnections: async () => {
     const api = (window as unknown as {
@@ -299,7 +314,16 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
   },
 
   setActiveConnection: (id) => {
-    set({ activeConnectionId: id, runs: [], runDetail: null, schedules: [], metrics: null });
+    set({
+      activeConnectionId: id,
+      runs: [],
+      runDetail: null,
+      schedules: [],
+      metrics: null,
+      policies: [],
+      policiesSupported: true,
+      policiesError: null,
+    });
   },
 
   checkHealth: async (connectionId) => {
@@ -429,7 +453,7 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
     }
   },
 
-  triggerRun: async (diagramPath) => {
+  triggerRun: async (diagramPath, policyName) => {
     const trimmed = diagramPath.trim();
     if (!trimmed) {
       throw new OrchestratorRequestError('Diagram path is required', null);
@@ -438,13 +462,46 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
     if (!connectionId) {
       throw new OrchestratorRequestError('No active daemon connection', null);
     }
+    const policy = policyName?.trim();
     const payload = await proxyJson<{ status: string; item_id: string; queue: string }>(
       connectionId,
       'POST',
       '/trigger',
-      { diagram_path: trimmed },
+      { diagram_path: trimmed, ...(policy ? { policy } : {}) },
     );
     return { item_id: payload.item_id, queue: payload.queue };
+  },
+
+  refreshPolicies: async () => {
+    const connectionId = get().activeConnectionId;
+    if (!connectionId) return;
+    set({ policiesLoading: true, policiesError: null });
+    try {
+      const payload = await proxyJson<{ policies: ServePolicySummary[] }>(
+        connectionId,
+        'GET',
+        '/policies',
+      );
+      set({
+        policies: payload.policies,
+        policiesLoading: false,
+        policiesSupported: true,
+        policiesError: null,
+      });
+    } catch (error) {
+      const status = error instanceof OrchestratorRequestError ? error.status : null;
+      set({
+        policies: [],
+        policiesLoading: false,
+        policiesSupported: status !== 501 && status !== 404,
+        policiesError:
+          status === 501 || status === 404
+            ? null
+            : error instanceof Error
+              ? error.message
+              : 'Failed to load policies',
+      });
+    }
   },
 
   refreshSchedules: async () => {

@@ -1701,6 +1701,8 @@
       "runNow": "Ejecutar…",
       "runFormPath": "Ruta del diagrama en el host del runner",
       "runFormSubmit": "Encolar ejecución",
+      "policyLabel": "Política de permisos",
+      "policyNone": "Política predeterminada",
       "triggerQueued": "En cola: {{itemId}}",
       "autoRefresh": "Auto-actualizar",
       "autoRefreshOff": "Auto-actualizar: no",

@@ -113,6 +113,43 @@ describe('ControlTowerDialog', () => {
     await waitFor(() => expect(refreshMock).toHaveBeenCalled());
   });
 
+  test('run form offers registry policy picker and passes the selected name', async () => {
+    const originalRefreshPolicies = useOrchestratorStore.getState().refreshPolicies;
+    const triggerMock = vi.fn(async () => ({ item_id: 'item-pol', queue: 'jobs' }));
+    const refreshMock = vi.fn(async () => undefined);
+    const refreshPoliciesMock = vi.fn(async () => undefined);
+    useOrchestratorStore.setState({
+      policies: [
+        { name: 'prod-strict', version: 2 },
+        { name: 'prod-readonly', version: 1 },
+      ],
+      policiesSupported: true,
+      policiesError: null,
+      refreshPolicies: refreshPoliciesMock,
+      triggerRun: triggerMock,
+      refreshRuns: refreshMock,
+    });
+
+    try {
+      renderDialog();
+      fireEvent.click(screen.getByTestId('orchestrator-run-toggle'));
+      await waitFor(() => expect(refreshPoliciesMock).toHaveBeenCalled());
+      fireEvent.change(screen.getByTestId('orchestrator-run-path-input'), {
+        target: { value: 'jobs/strict.forge' },
+      });
+      fireEvent.change(screen.getByTestId('orchestrator-run-policy-select'), {
+        target: { value: 'prod-strict' },
+      });
+      fireEvent.click(screen.getByTestId('orchestrator-run-submit'));
+
+      await waitFor(() =>
+        expect(triggerMock).toHaveBeenCalledWith('jobs/strict.forge', 'prod-strict'),
+      );
+    } finally {
+      useOrchestratorStore.setState({ refreshPolicies: originalRefreshPolicies });
+    }
+  });
+
   test('schedule delete requires confirmation then calls the store (issue #876)', async () => {
     const deleteMock = vi.fn(async () => undefined);
     const refreshMock = vi.fn(async () => undefined);
