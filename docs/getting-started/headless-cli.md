@@ -64,7 +64,7 @@ fail-closed and backward compatible with the single-token setup:
 - **Scoped tokens + rotation** — `--token-file` accepts one entry per
   line (`admin` | `trigger` | `read`; bare entries are admin, so the
   pre-#908 single token keeps working). `read` covers the observation
-  surface (`/runs*`, `/queues/*/items`, `/schedules` GETs), `trigger`
+  surface (`/runs*`, `/queues/*`, `/schedules` GETs), `trigger`
   covers `POST /trigger`, `admin` covers mutations (cancel, requeue,
   schedule PUT/DELETE). Entries may also name the principal and restrict
   it to specific work queues (issue #926):
@@ -193,6 +193,53 @@ rpaforge-runner serve  --queue jobs --db-path ./queue.db --schedules ./schedules
 ```
 
 ---
+
+### Dead-letter policies (issue #897)
+
+A dead-lettered item no longer has to wait for a human requeue. Each queue store
+(SQLite and PostgreSQL parity) persists a per-queue dead-letter policy:
+
+- `auto_requeue` (int, default `0`): how many times a DeadLetter item is
+  automatically requeued to `New` before being left dead permanently. The item
+  tracks `dl_requeue_count` separately from the normal per-run `retry_count`.
+- `backoff_seconds` (number, default `60`): base backoff before an auto-requeued
+  item becomes eligible for pickup (exponential per auto-requeue, capped at 1h,
+  stored as `defer_until`).
+- `ttl_seconds` (positive number or `null`, default `null`): after this many
+  seconds in `DeadLetter` (measured from `dead_lettered_at`, falling back to
+  `updated_at` for legacy rows) the item transitions to the terminal `Expired`
+  status — visible in `/queues/{name}/items?status=Expired`, `/metrics` stats and
+  a `dead_letter_expired` NDJSON event. `Successful` and other non-dead-letter
+  items are never touched.
+- `notify` (bool, default `false`) and `webhook_url` (string or `null`): on a
+  transition into `DeadLetter` the engine emits a `dead_letter_notification`
+  NDJSON event and increments the `rpaforge.queue.dead_letter` OTel counter; when
+  `webhook_url` is set it also delivers a JSON webhook via the Notifications
+  library `WebhookTransport` (SSRF guard and secret-masking intact). Setting
+  `webhook_url` implies notification even with `notify: false`. Notification
+  rights are claimed atomically (`dl_notified`) in the store, so the evaluator
+  loop, serve background loop and multiple workers never re-send for the same
+  dead-letter episode; each new transition notifies at most once.
+
+Configure via either channel (both write to the shared store table, so serve and
+daemons over the same SQLite file or PostgreSQL DSN agree immediately):
+
+- `rpaforge-runner daemon --queue jobs --queue-config ./queue-config.json` — JSON
+  file `{"queues": {"jobs": {"auto_requeue": 2, "backoff_seconds": 30, "ttl_seconds": 86400, "notify": true, "webhook_url": "https://..."}}}`
+  (or a flat `{"jobs": {...}}` mapping). Hot-reloaded on file change. `serve`
+  accepts the same `--queue-config` to seed policies and runs a background
+  evaluator every `--dead-letter-poll` seconds (default `5`).
+- Serve REST endpoints (`read` scope for GETs, `admin` for PUT/DELETE, per-queue
+  grants enforced; `webhook_url` is never logged in audit events):
+  - `GET /queues/{name}` — queue `stats`, effective `policy`, `policy_configured`
+    flag and a `dead_letter` summary (`count`, `expired`, `auto_requeue_limit`).
+  - `GET /queues/{name}/policy` — `{"policy": {...}, "configured": bool}`.
+  - `PUT /queues/{name}/policy` — validate and upsert policy (400 on invalid
+    fields or unknown keys).
+  - `DELETE /queues/{name}/policy` — remove the policy (back to manual requeue only).
+
+Control Tower → Queues shows the policy form (view/edit/save/clear), `Expired`
+counts and per-item auto-requeue / notified badges.
 
 ## 3. Cron-Scheduled Execution (`rpaforge-runner daemon --schedules`)
 

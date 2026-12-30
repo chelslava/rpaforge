@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from rpaforge.queues.dead_letter import DeadLetterPolicy
 from rpaforge.queues.models import QueueItem, QueueItemStatus, QueuePriority
 
 logger = logging.getLogger("rpaforge.queues.postgres")
@@ -26,7 +27,8 @@ NOTIFY_CHANNEL = "rpaforge_queues"
 _ITEM_COLUMNS = (
     "SELECT id, queue_name, reference, priority, payload_json, status, "
     "retry_count, max_retries, lock_expires_at, defer_until, "
-    "error_message, created_at, updated_at FROM work_queue_items"
+    "error_message, created_at, updated_at, dl_requeue_count, dead_lettered_at, "
+    "dl_notified FROM work_queue_items"
 )
 
 #: run_records column list (issue #887) — same positional contract as
@@ -119,6 +121,25 @@ class PostgreSQLQueueStore:
                         BOOLEAN NOT NULL DEFAULT FALSE
                         """
                     )
+                for migration in (
+                    "ALTER TABLE work_queue_items ADD COLUMN IF NOT EXISTS "
+                    "dl_requeue_count INT NOT NULL DEFAULT 0",
+                    "ALTER TABLE work_queue_items ADD COLUMN IF NOT EXISTS "
+                    "dead_lettered_at TIMESTAMPTZ",
+                    "ALTER TABLE work_queue_items ADD COLUMN IF NOT EXISTS "
+                    "dl_notified BOOLEAN NOT NULL DEFAULT FALSE",
+                ):
+                    with contextlib.suppress(Exception):
+                        cur.execute(migration)
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS queue_dead_letter_policies (
+                        queue_name VARCHAR(128) PRIMARY KEY,
+                        policy_json TEXT NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL
+                    )
+                    """
+                )
                 # Runs surface (issue #887): mirrors the sqlite run_records
                 # table so serve answers /runs* from either backend.
                 cur.execute(
@@ -151,6 +172,7 @@ class PostgreSQLQueueStore:
             else:
                 with contextlib.suppress(Exception):
                     payload = json.loads(row[4])
+        dead_lettered_at = row[14] if len(row) > 14 else None
         return QueueItem(
             id=str(row[0]),
             queue_name=str(row[1]),
@@ -173,6 +195,9 @@ class PostgreSQLQueueStore:
             updated_at=row[12].isoformat()
             if hasattr(row[12], "isoformat")
             else str(row[12]),
+            dl_requeue_count=int(row[13] or 0) if len(row) > 13 else 0,
+            dead_lettered_at=_ts_to_iso(dead_lettered_at),
+            dl_notified=bool(row[15]) if len(row) > 15 else False,
         )
 
     def add_item(
@@ -389,21 +414,14 @@ class PostgreSQLQueueStore:
 
         with self._connection() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT id, queue_name, reference, priority, payload_json, status,
-                           retry_count, max_retries, lock_expires_at, defer_until,
-                           error_message, created_at, updated_at
-                    FROM work_queue_items WHERE id = %s
-                    """,
-                    (item_id,),
-                )
+                cur.execute(f"{_ITEM_COLUMNS} WHERE id = %s", (item_id,))
                 row = cur.fetchone()
                 if not row:
                     raise ValueError(f"Queue item with ID '{item_id}' not found")
 
                 retry_count = int(row[6])
                 max_retries = int(row[7])
+                prev_status = str(row[5])
                 next_status = st_enum.value
                 defer_until = None
 
@@ -416,11 +434,21 @@ class PostgreSQLQueueStore:
                     else:
                         next_status = QueueItemStatus.DEAD_LETTER.value
 
+                dead_lettered_at = None
+                dl_notified = False
+                if next_status == QueueItemStatus.DEAD_LETTER.value:
+                    if prev_status == QueueItemStatus.DEAD_LETTER.value:
+                        dead_lettered_at = row[14] or now
+                        dl_notified = bool(row[15]) if len(row) > 15 else False
+                    else:
+                        dead_lettered_at = now
+
                 cur.execute(
                     """
                     UPDATE work_queue_items
                     SET status = %s, retry_count = %s, error_message = %s,
-                        lock_expires_at = NULL, defer_until = %s, updated_at = %s
+                        lock_expires_at = NULL, defer_until = %s,
+                        dead_lettered_at = %s, dl_notified = %s, updated_at = %s
                     WHERE id = %s
                     """,
                     (
@@ -428,21 +456,15 @@ class PostgreSQLQueueStore:
                         retry_count,
                         error_message,
                         defer_until,
+                        dead_lettered_at,
+                        dl_notified,
                         now,
                         item_id,
                     ),
                 )
                 conn.commit()
 
-                cur.execute(
-                    """
-                    SELECT id, queue_name, reference, priority, payload_json, status,
-                           retry_count, max_retries, lock_expires_at, defer_until,
-                           error_message, created_at, updated_at
-                    FROM work_queue_items WHERE id = %s
-                    """,
-                    (item_id,),
-                )
+                cur.execute(f"{_ITEM_COLUMNS} WHERE id = %s", (item_id,))
                 updated_row = cur.fetchone()
                 if updated_row is None:
                     raise RuntimeError(f"Queue item '{item_id}' not found after update")
@@ -512,6 +534,7 @@ class PostgreSQLQueueStore:
             QueueItemStatus.RETRIED.value: 0,
             QueueItemStatus.DEAD_LETTER.value: 0,
             QueueItemStatus.CANCELLED.value: 0,
+            QueueItemStatus.EXPIRED.value: 0,
         }
         for row in rows:
             stats[row[0]] = int(row[1])
@@ -530,7 +553,9 @@ class PostgreSQLQueueStore:
                         """
                         UPDATE work_queue_items
                         SET status = 'New', retry_count = 0, error_message = NULL,
-                            lock_expires_at = NULL, defer_until = NULL, updated_at = %s
+                            lock_expires_at = NULL, defer_until = NULL,
+                            dl_requeue_count = 0, dead_lettered_at = NULL,
+                            dl_notified = FALSE, updated_at = %s
                         WHERE queue_name = %s AND id = %s AND status = 'DeadLetter'
                         """,
                         (now, queue_name, item_id),
@@ -540,13 +565,152 @@ class PostgreSQLQueueStore:
                         """
                         UPDATE work_queue_items
                         SET status = 'New', retry_count = 0, error_message = NULL,
-                            lock_expires_at = NULL, defer_until = NULL, updated_at = %s
+                            lock_expires_at = NULL, defer_until = NULL,
+                            dl_requeue_count = 0, dead_lettered_at = NULL,
+                            dl_notified = FALSE, updated_at = %s
                         WHERE queue_name = %s AND status = 'DeadLetter'
                         """,
                         (now, queue_name),
                     )
                 conn.commit()
                 return int(cur.rowcount or 0)
+
+    # -- Dead-letter policy surface (issue #897) ------------------------------
+
+    def get_queue_policy(self, queue_name: str) -> dict[str, Any] | None:
+        """Return stored dead-letter policy dict for ``queue_name``, or ``None``."""
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT policy_json FROM queue_dead_letter_policies "
+                    "WHERE queue_name = %s",
+                    (queue_name,),
+                )
+                row = cur.fetchone()
+        if row is None:
+            return None
+        return row[0] if isinstance(row[0], dict) else json.loads(row[0])
+
+    def set_queue_policy(
+        self, queue_name: str, policy: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Validate and upsert a dead-letter policy for ``queue_name``."""
+        canonical = DeadLetterPolicy.from_dict(policy).to_dict()
+        if not queue_name or not str(queue_name).strip():
+            raise ValueError("queue_name must be a non-empty string")
+        queue_name = str(queue_name).strip()
+        now = datetime.now(timezone.utc)
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO queue_dead_letter_policies (queue_name, policy_json, updated_at)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (queue_name) DO UPDATE SET
+                        policy_json = EXCLUDED.policy_json,
+                        updated_at = EXCLUDED.updated_at
+                    """,
+                    (queue_name, json.dumps(canonical, ensure_ascii=False), now),
+                )
+            conn.commit()
+        return canonical
+
+    def delete_queue_policy(self, queue_name: str) -> bool:
+        """Remove the dead-letter policy for ``queue_name``; True if one existed."""
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM queue_dead_letter_policies WHERE queue_name = %s",
+                    (queue_name,),
+                )
+                deleted = int(cur.rowcount or 0) > 0
+            conn.commit()
+        return deleted
+
+    def list_queue_policies(self) -> list[dict[str, Any]]:
+        """Return all configured dead-letter policies with their queue names."""
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT queue_name, policy_json, updated_at "
+                    "FROM queue_dead_letter_policies ORDER BY queue_name ASC"
+                )
+                rows = cur.fetchall()
+        return [
+            {
+                "queue_name": str(row[0]),
+                "policy": row[1] if isinstance(row[1], dict) else json.loads(row[1]),
+                "updated_at": _ts_to_iso(row[2]),
+            }
+            for row in rows
+        ]
+
+    def claim_dead_letter_notification(
+        self, item_id: str, queue_name: str
+    ) -> QueueItem | None:
+        """Atomically claim the one notification slot for the current dead-letter episode."""
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE work_queue_items
+                    SET dl_notified = TRUE
+                    WHERE id = %s AND queue_name = %s AND status = 'DeadLetter'
+                          AND dl_notified = FALSE
+                    """,
+                    (item_id, queue_name),
+                )
+                claimed = int(cur.rowcount or 0) > 0
+            conn.commit()
+        return self.get_item(item_id) if claimed else None
+
+    def auto_requeue_dead_letter(
+        self,
+        item_id: str,
+        queue_name: str,
+        max_requeues: int,
+        defer_seconds: float = 0.0,
+    ) -> QueueItem | None:
+        """Atomically requeue one DeadLetter item if its auto-requeue budget remains."""
+        now = datetime.now(timezone.utc)
+        defer_until = (
+            now + timedelta(seconds=defer_seconds) if defer_seconds > 0 else None
+        )
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE work_queue_items
+                    SET status = 'New', retry_count = 0, error_message = NULL,
+                        lock_expires_at = NULL, defer_until = %s,
+                        dl_requeue_count = dl_requeue_count + 1, dl_notified = FALSE,
+                        dead_lettered_at = NULL, updated_at = %s
+                    WHERE id = %s AND queue_name = %s AND status = 'DeadLetter'
+                          AND dl_requeue_count < %s
+                    """,
+                    (defer_until, now, item_id, queue_name, int(max_requeues)),
+                )
+                updated = int(cur.rowcount or 0) > 0
+            conn.commit()
+        return self.get_item(item_id) if updated else None
+
+    def expire_dead_letter(self, item_id: str, queue_name: str) -> QueueItem | None:
+        """Atomically transition one DeadLetter item to terminal ``Expired`` status."""
+        now = datetime.now(timezone.utc)
+        with self._connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE work_queue_items
+                    SET status = 'Expired', lock_expires_at = NULL, defer_until = NULL,
+                        error_message = 'Dead-letter TTL expired', updated_at = %s
+                    WHERE id = %s AND queue_name = %s AND status = 'DeadLetter'
+                    """,
+                    (now, item_id, queue_name),
+                )
+                updated = int(cur.rowcount or 0) > 0
+            conn.commit()
+        return self.get_item(item_id) if updated else None
 
     def list_items(
         self,
@@ -563,8 +727,8 @@ class PostgreSQLQueueStore:
             with conn.cursor() as cur:
                 if status:
                     cur.execute(
-                        """
-                        SELECT * FROM work_queue_items
+                        f"""
+                        {_ITEM_COLUMNS}
                         WHERE queue_name = %s AND status = %s
                         ORDER BY created_at DESC, id DESC
                         LIMIT %s
@@ -573,8 +737,8 @@ class PostgreSQLQueueStore:
                     )
                 else:
                     cur.execute(
-                        """
-                        SELECT * FROM work_queue_items
+                        f"""
+                        {_ITEM_COLUMNS}
                         WHERE queue_name = %s
                         ORDER BY created_at DESC, id DESC
                         LIMIT %s

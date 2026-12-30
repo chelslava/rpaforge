@@ -76,6 +76,17 @@ export interface ServeQueueItem {
   error_message: string | null;
   created_at: string;
   updated_at: string;
+  dl_requeue_count?: number;
+  dead_lettered_at?: string | null;
+  dl_notified?: boolean;
+}
+
+export interface DeadLetterPolicyConfig {
+  auto_requeue: number;
+  backoff_seconds: number;
+  ttl_seconds: number | null;
+  notify: boolean;
+  webhook_url: string | null;
 }
 
 export interface LogTailResult {
@@ -161,6 +172,10 @@ interface OrchestratorState {
   queueItems: ServeQueueItem[];
   queueItemsLoading: boolean;
   queueItemsError: string | null;
+  queuePolicy: DeadLetterPolicyConfig | null;
+  queuePolicyConfigured: boolean;
+  queuePolicyLoading: boolean;
+  queuePolicyError: string | null;
   itemDiagnoses: Record<string, QueuedItemDiagnosis | null>;
   policies: ServePolicySummary[];
   policiesLoading: boolean;
@@ -196,6 +211,9 @@ interface OrchestratorState {
   ) => () => void;
   requeueItem: (itemId: string) => Promise<void>;
   requeueAllDeadLetter: () => Promise<void>;
+  fetchQueuePolicy: () => Promise<void>;
+  saveQueuePolicy: (policy: DeadLetterPolicyConfig) => Promise<void>;
+  deleteQueuePolicy: () => Promise<void>;
   /** Read-only diagnosis artifact for a dead-letter item (issue #906); null = none stored. */
   fetchItemDiagnosis: (itemId: string) => Promise<QueuedItemDiagnosis | null>;
 }
@@ -232,6 +250,10 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
   queueItems: [],
   queueItemsLoading: false,
   queueItemsError: null,
+  queuePolicy: null,
+  queuePolicyConfigured: false,
+  queuePolicyLoading: false,
+  queuePolicyError: null,
   itemDiagnoses: {},
   policies: [],
   policiesLoading: false,
@@ -700,5 +722,79 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
       {},
     );
     await get().fetchQueueItems({ status: 'DeadLetter' });
+  },
+
+  fetchQueuePolicy: async () => {
+    const connectionId = get().activeConnectionId;
+    if (!connectionId) return;
+    let queueName = get().metrics?.queue;
+    if (!queueName) {
+      await get().refreshMetrics();
+      queueName = get().metrics?.queue;
+    }
+    if (!queueName) {
+      set({ queuePolicyError: 'No queue known for this connection' });
+      return;
+    }
+    set({ queuePolicyLoading: true, queuePolicyError: null });
+    try {
+      const payload = await proxyJson<{
+        policy: DeadLetterPolicyConfig;
+        configured: boolean;
+      }>(connectionId, 'GET', `/queues/${encodeURIComponent(queueName)}/policy`);
+      set({
+        queuePolicy: payload.policy,
+        queuePolicyConfigured: payload.configured,
+        queuePolicyLoading: false,
+      });
+    } catch (error) {
+      set({
+        queuePolicyLoading: false,
+        queuePolicyError:
+          error instanceof Error ? error.message : 'Failed to load dead-letter policy',
+      });
+    }
+  },
+
+  saveQueuePolicy: async (policy) => {
+    const connectionId = get().activeConnectionId;
+    const queueName = get().metrics?.queue;
+    if (!connectionId || !queueName) {
+      throw new OrchestratorRequestError('No active daemon connection', null);
+    }
+    try {
+      const payload = await proxyJson<{ policy: DeadLetterPolicyConfig }>(
+        connectionId,
+        'PUT',
+        `/queues/${encodeURIComponent(queueName)}/policy`,
+        policy,
+      );
+      set({
+        queuePolicy: payload.policy,
+        queuePolicyConfigured: true,
+        queuePolicyError: null,
+      });
+    } catch (error) {
+      set({
+        queuePolicyError:
+          error instanceof Error ? error.message : 'Failed to save dead-letter policy',
+      });
+      throw error;
+    }
+  },
+
+  deleteQueuePolicy: async () => {
+    const connectionId = get().activeConnectionId;
+    const queueName = get().metrics?.queue;
+    if (!connectionId || !queueName) {
+      throw new OrchestratorRequestError('No active daemon connection', null);
+    }
+    await proxyJson(
+      connectionId,
+      'DELETE',
+      `/queues/${encodeURIComponent(queueName)}/policy`,
+    );
+    set({ queuePolicyConfigured: false, queuePolicyError: null });
+    await get().fetchQueuePolicy();
   },
 }));

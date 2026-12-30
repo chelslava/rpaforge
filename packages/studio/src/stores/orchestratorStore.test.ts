@@ -80,6 +80,10 @@ const resetStore = () => {
     queueItems: [],
     queueItemsLoading: false,
     queueItemsError: null,
+    queuePolicy: null,
+    queuePolicyConfigured: false,
+    queuePolicyLoading: false,
+    queuePolicyError: null,
     policies: [],
     policiesLoading: false,
     policiesSupported: true,
@@ -467,5 +471,102 @@ describe('orchestratorStore', () => {
     const error = new OrchestratorRequestError('nope', 409);
     expect(error.status).toBe(409);
     expect(error.name).toBe('OrchestratorRequestError');
+  });
+});
+
+
+describe('dead-letter policy store actions (issue #897)', () => {
+  beforeEach(() => {
+    proxyMock.mockReset();
+    resetStore();
+    useOrchestratorStore.setState({
+      activeConnectionId: 'conn-1',
+      metrics: { queue: 'jobs', stats: {} },
+    });
+  });
+
+  test('fetchQueuePolicy loads policy for the metrics queue', async () => {
+    proxyMock.mockResolvedValueOnce(
+      jsonResponse({
+        queue: 'jobs',
+        configured: true,
+        policy: {
+          auto_requeue: 2,
+          backoff_seconds: 30,
+          ttl_seconds: 3600,
+          notify: true,
+          webhook_url: 'https://hooks.example.test/dlq',
+        },
+      }),
+    );
+    await useOrchestratorStore.getState().fetchQueuePolicy();
+    expect(proxyMock).toHaveBeenCalledWith({
+      connectionId: 'conn-1',
+      method: 'GET',
+      path: '/queues/jobs/policy',
+      body: undefined,
+    });
+    const state = useOrchestratorStore.getState();
+    expect(state.queuePolicyConfigured).toBe(true);
+    expect(state.queuePolicy?.auto_requeue).toBe(2);
+    expect(state.queuePolicyLoading).toBe(false);
+  });
+
+  test('saveQueuePolicy PUTs policy and updates state', async () => {
+    const next = {
+      auto_requeue: 1,
+      backoff_seconds: 15,
+      ttl_seconds: null,
+      notify: true,
+      webhook_url: null,
+    };
+    proxyMock.mockResolvedValueOnce(jsonResponse({ status: 'upserted', queue: 'jobs', policy: next, configured: true }));
+    await useOrchestratorStore.getState().saveQueuePolicy(next);
+    expect(proxyMock).toHaveBeenCalledWith({
+      connectionId: 'conn-1',
+      method: 'PUT',
+      path: '/queues/jobs/policy',
+      body: next,
+    });
+    expect(useOrchestratorStore.getState().queuePolicy).toEqual(next);
+    expect(useOrchestratorStore.getState().queuePolicyConfigured).toBe(true);
+  });
+
+  test('saveQueuePolicy surfaces server error and records message', async () => {
+    proxyMock.mockResolvedValueOnce(jsonResponse({ error: 'auto_requeue must be >= 0' }, 400));
+    await expect(
+      useOrchestratorStore.getState().saveQueuePolicy({
+        auto_requeue: -1,
+        backoff_seconds: 60,
+        ttl_seconds: null,
+        notify: false,
+        webhook_url: null,
+      }),
+    ).rejects.toThrow('auto_requeue must be >= 0');
+    expect(useOrchestratorStore.getState().queuePolicyError).toContain('auto_requeue');
+  });
+
+  test('deleteQueuePolicy DELETEs and refetches default policy', async () => {
+    proxyMock
+      .mockResolvedValueOnce(jsonResponse({ status: 'deleted', removed: true }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          queue: 'jobs',
+          configured: false,
+          policy: {
+            auto_requeue: 0,
+            backoff_seconds: 60,
+            ttl_seconds: null,
+            notify: false,
+            webhook_url: null,
+          },
+        }),
+      );
+    await useOrchestratorStore.getState().deleteQueuePolicy();
+    expect(proxyMock.mock.calls[0][0]).toMatchObject({
+      method: 'DELETE',
+      path: '/queues/jobs/policy',
+    });
+    expect(useOrchestratorStore.getState().queuePolicyConfigured).toBe(false);
   });
 });

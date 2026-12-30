@@ -24,6 +24,7 @@ export const QUEUE_STATUS_KEYS = [
   'Successful',
   'Failed',
   'DeadLetter',
+  'Expired',
 ] as const;
 
 /** Compact uptime rendering for the host summary (issue #880). */

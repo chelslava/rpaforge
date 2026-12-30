@@ -74,3 +74,31 @@ class QueueStore(Protocol):
         With ``status`` set, only items in that status are returned.
         """
         raise NotImplementedError
+
+    def get_queue_policy(self, queue_name: str) -> dict[str, Any] | None:
+        """Return stored dead-letter policy dict, or ``None`` (issue #897)."""
+
+    def set_queue_policy(
+        self, queue_name: str, policy: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Validate and upsert a per-queue dead-letter policy (issue #897)."""
+
+    def delete_queue_policy(self, queue_name: str) -> bool:
+        """Remove a dead-letter policy (issue #897)."""
+
+    def claim_dead_letter_notification(
+        self, item_id: str, queue_name: str
+    ) -> QueueItem | None:
+        """Atomically claim one notification for a dead-letter transition."""
+
+    def auto_requeue_dead_letter(
+        self,
+        item_id: str,
+        queue_name: str,
+        max_requeues: int,
+        defer_seconds: float = 0.0,
+    ) -> QueueItem | None:
+        """Atomically auto-requeue one DeadLetter item within budget."""
+
+    def expire_dead_letter(self, item_id: str, queue_name: str) -> QueueItem | None:
+        """Atomically transition one DeadLetter item to ``Expired``."""

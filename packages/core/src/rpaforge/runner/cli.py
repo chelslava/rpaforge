@@ -346,6 +346,21 @@ def _daemon_command(args: argparse.Namespace) -> int:
                     "single-host --schedules without --orchestrator is unchanged."
                 ),
             )
+    queue_config_path = getattr(args, "queue_config", None)
+    if queue_config_path:
+        from rpaforge.queues.dead_letter import load_queue_config
+
+        try:
+            policies = load_queue_config(queue_config_path)
+        except (OSError, ValueError) as error:
+            event_logger.emit(
+                "log_message",
+                level="ERROR",
+                message=f"Invalid queue config file: {error}",
+            )
+            return int(RunExitCode.CONFIGURATION_ERROR)
+        for qname, pol in policies.items():
+            backend.store.set_queue_policy(qname, pol.to_dict())
     listener = None
     if getattr(args, "pg_dsn", None):
         from rpaforge.queues.postgres_store import PostgresQueueListener
@@ -387,6 +402,7 @@ def _daemon_command(args: argparse.Namespace) -> int:
         policy=policy,
         heartbeat=heartbeat,
         policy_client=policy_client,
+        queue_config_path=queue_config_path,
     )
     return daemon.run()
 
@@ -568,6 +584,15 @@ def _serve_command(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return int(RunExitCode.CONFIGURATION_ERROR)
+    queue_config_path = getattr(args, "queue_config", None)
+    if queue_config_path:
+        from rpaforge.queues.dead_letter import load_queue_config
+
+        try:
+            load_queue_config(queue_config_path)
+        except (OSError, ValueError) as error:
+            print(f"Invalid --queue-config file: {error}", file=sys.stderr)
+            return int(RunExitCode.CONFIGURATION_ERROR)
     config = ServeConfig(
         queue_name=args.queue,
         db_path=args.db_path,
@@ -588,6 +613,8 @@ def _serve_command(args: argparse.Namespace) -> int:
         logs_dir=getattr(args, "logs_dir", None),
         orchestrator_url=orchestrator_url or None,
         orchestrator_token=orchestrator_token,
+        queue_config_path=queue_config_path,
+        dead_letter_poll_seconds=getattr(args, "dead_letter_poll", 5.0),
     )
     if store is not None:
         return serve(config, store=store)
@@ -779,6 +806,12 @@ def create_parser() -> argparse.ArgumentParser:
         help="Path to a JSON file with cron schedules to enqueue (issue #818)",
     )
     daemon_parser.add_argument(
+        "--queue-config",
+        help="Path to a JSON file with per-queue dead-letter policies "
+        "(auto_requeue/backoff_seconds/ttl_seconds/notify/webhook_url, issue #897); "
+        "reloaded on file change",
+    )
+    daemon_parser.add_argument(
         "--schedule-state",
         help="Path to the schedule last-run state file "
         "(default: <schedules>.state.json next to the schedules file)",
@@ -860,6 +893,17 @@ def create_parser() -> argparse.ArgumentParser:
         "--schedules",
         help="Path to the daemon's schedules JSON file, enables the "
         "GET/PUT /schedules endpoints (issue #857)",
+    )
+    serve_parser.add_argument(
+        "--queue-config",
+        help="Path to a JSON file seeding per-queue dead-letter policies "
+        "(issue #897); GET/PUT /queues/{name}/policy are always available",
+    )
+    serve_parser.add_argument(
+        "--dead-letter-poll",
+        type=float,
+        default=5.0,
+        help="Interval in seconds between dead-letter policy evaluations (default: 5)",
     )
     serve_parser.add_argument(
         "--logs-dir",

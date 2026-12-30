@@ -73,3 +73,24 @@ while True:
     except Exception as exc:
         queues.set_item_status(item_id=item["id"], status="Failed", error_message=str(exc))
 ```
+
+---
+
+## Dead-letter policies (#897)
+
+Unattended queues can configure automatic handling of `DeadLetter` items instead of
+leaving them until manual `Requeue Dead Letter Items`:
+
+- **Auto-requeue** (`auto_requeue`, `backoff_seconds`): requeue an item into `New`
+  up to N times after it dead-letters, with exponential backoff before pickup.
+  `dl_requeue_count` tracks policy requeues separately from run `retry_count`.
+- **TTL expiry** (`ttl_seconds`): dead-letter items older than the TTL transition
+  to the terminal `Expired` status (`get_queue_stats` reports `Expired`).
+- **Notifications** (`notify`, `webhook_url`): emit an NDJSON event and OTel
+  `rpaforge.queue.dead_letter` counter plus an optional `WebhookTransport` POST,
+  once per dead-letter transition (atomically deduplicated across workers/loops).
+
+Policies are stored per queue in the queue database (SQLite and PostgreSQL parity)
+and can be managed via `daemon --queue-config` or the serve endpoints
+`GET/PUT/DELETE /queues/{name}/policy`, or edited in Studio Control Tower → Queues.
+See `docs/getting-started/headless-cli.md` for the full field reference.

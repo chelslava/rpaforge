@@ -68,6 +68,9 @@ class _FakeCursor:
                 "created_at": created_at,
                 "updated_at": updated_at,
                 "cancel_requested": False,
+                "dl_requeue_count": 0,
+                "dead_lettered_at": None,
+                "dl_notified": False,
             }
             self._rowcount = 1
             return
@@ -140,15 +143,25 @@ class _FakeCursor:
                 item["lock_expires_at"] = lock_exp
                 item["updated_at"] = updated_at
             elif "retry_count = %s" in normalized:
-                # set_item_status: (status, retry_count, error, defer, updated, id)
-                status, retry_count, error_message, defer_until, updated_at, _ = params
-                if status == "Failed":
-                    status = "DeadLetter"
+                # set_item_status: (status, retry_count, error, defer,
+                #                    dead_lettered_at, dl_notified, updated, id)
+                (
+                    status,
+                    retry_count,
+                    error_message,
+                    defer_until,
+                    dead_lettered_at,
+                    dl_notified,
+                    updated_at,
+                    _,
+                ) = params
                 item["status"] = status
                 item["retry_count"] = retry_count
                 item["error_message"] = error_message
                 item["lock_expires_at"] = None
                 item["defer_until"] = defer_until
+                item["dead_lettered_at"] = dead_lettered_at
+                item["dl_notified"] = dl_notified
                 item["updated_at"] = updated_at
             elif "IN ('New', 'Retried')" in normalized:
                 # cancel_item: (status, error_message, updated_at, item_id)
@@ -243,6 +256,9 @@ class _FakeCursor:
             item["error_message"],
             item["created_at"],
             item["updated_at"],
+            item.get("dl_requeue_count", 0),
+            item.get("dead_lettered_at"),
+            item.get("dl_notified", False),
         )
 
     @staticmethod

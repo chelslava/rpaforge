@@ -16,6 +16,7 @@ from rpaforge.cli.run import load_diagram
 from rpaforge.config import get_runs_dir
 from rpaforge.core.policy import Policy
 from rpaforge.observability import otel
+from rpaforge.queues.dead_letter import DeadLetterPolicyEngine, load_queue_config
 from rpaforge.queues.models import QueueItemStatus
 from rpaforge.queues.sqlite_store import SQLiteQueueStore
 from rpaforge.runner.logging import EventLogger, TeeEventLogger
@@ -219,6 +220,8 @@ class RunnerDaemon:
         logs_dir: Path | str | None = None,
         heartbeat: Any | None = None,
         policy_client: PolicyRegistryClient | None = None,
+        dead_letter_engine: Any | None = None,
+        queue_config_path: Path | str | None = None,
     ) -> None:
         self.queue_name = queue_name
         self.backend = backend or SQLiteEmbeddedQueue()
@@ -260,6 +263,13 @@ class RunnerDaemon:
         #: (issue #924); ``None`` keeps the daemon byte-identical to pre-#924.
         self.heartbeat = heartbeat
         self.policy_client = policy_client
+        #: Dead-letter policy engine (issue #897); lazily built over the
+        #: backend's store when the backend exposes one.
+        self.dead_letter_engine = dead_letter_engine
+        self.queue_config_path = (
+            Path(queue_config_path) if queue_config_path is not None else None
+        )
+        self._queue_config_signature: tuple[int, int] | None = None
 
     def wake(self) -> None:
         """Interrupt the idle sleep (listener callback for NOTIFY delivery)."""
@@ -366,6 +376,8 @@ class RunnerDaemon:
                             message=f"Schedule evaluation error: {err}",
                         )
 
+                self._tick_dead_letter_policies()
+
                 # If capacity available in pool
                 if len(active_futures) < self.concurrency:
                     try:
@@ -438,6 +450,38 @@ class RunnerDaemon:
     def _store(self) -> Any | None:
         """The queue store behind the backend, when it exposes one."""
         return getattr(self.backend, "store", None)
+
+    def _tick_dead_letter_policies(self) -> None:
+        """Sync optional ``--queue-config`` file and run one dead-letter policy pass (#897)."""
+        store = self._store()
+        if store is None or not hasattr(store, "get_queue_policy"):
+            return
+        try:
+            if self.queue_config_path is not None:
+                stat = self.queue_config_path.stat()
+                signature = (stat.st_mtime_ns, stat.st_size)
+                if signature != self._queue_config_signature:
+                    policies = load_queue_config(self.queue_config_path)
+                    for qname, pol in policies.items():
+                        store.set_queue_policy(qname, pol.to_dict())
+                    self._queue_config_signature = signature
+                    self.logger.emit(
+                        "dead_letter_policies_loaded",
+                        queue=self.queue_name,
+                        queues=sorted(policies),
+                        source=str(self.queue_config_path),
+                    )
+            if self.dead_letter_engine is None:
+                self.dead_letter_engine = DeadLetterPolicyEngine(
+                    store, event_logger=self.logger
+                )
+            self.dead_letter_engine.tick_queue(self.queue_name)
+        except Exception as err:
+            self.logger.emit(
+                "log_message",
+                level="ERROR",
+                message=f"Dead-letter policy evaluation error: {err}",
+            )
 
     def _process_item(self, item: QueueTaskItem) -> None:
         """Process a single queue item with the supervisor."""

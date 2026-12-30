@@ -34,6 +34,7 @@ import json
 import logging
 import math
 import ssl
+import threading
 import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -50,6 +51,11 @@ from rpaforge.diagnosis.engine import (
     save_diagnosis_artifact,
 )
 from rpaforge.observability import otel
+from rpaforge.queues.dead_letter import (
+    DeadLetterPolicy,
+    DeadLetterPolicyEngine,
+    load_queue_config,
+)
 from rpaforge.queues.sqlite_store import SQLiteQueueStore
 from rpaforge.runner.logging import EventLogger
 from rpaforge.runner.policy_registry import (
@@ -159,6 +165,10 @@ class ServeConfig:
     policy_client: PolicyRegistryClient | None = field(
         default=None, repr=False, compare=False
     )
+    #: Optional JSON file seeding per-queue dead-letter policies (issue #897).
+    queue_config_path: Path | str | None = None
+    #: Cadence of the background dead-letter policy evaluator in serve (#897).
+    dead_letter_poll_seconds: float = 5.0
 
     def resolved_logs_dir(self) -> Path:
         """The per-run log directory, resolved lazily."""
@@ -195,6 +205,12 @@ class ServeApp:
                     token=config.orchestrator_token,
                 )
             )
+        self.dead_letter_engine = DeadLetterPolicyEngine(
+            self.store, event_logger=config.event_logger
+        )
+        if config.queue_config_path is not None:
+            for qname, pol in load_queue_config(config.queue_config_path).items():
+                self.store.set_queue_policy(qname, pol.to_dict())
 
     # -- GET ---------------------------------------------------------------
 
@@ -800,6 +816,123 @@ class ServeApp:
             "items": [item.to_dict() for item in items],
         }
 
+    def queue_detail_payload(
+        self,
+        queue_name: str,
+        authorization_header: str | None = None,
+        token_header: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """``GET /queues/{name}`` — queue stats, policy and dead-letter summary (#897)."""
+        _principal, denied = self._authorize_principal(
+            SCOPE_READ, authorization_header, token_header, queue_name=queue_name
+        )
+        if denied is not None:
+            return denied
+        stats = self.store.get_queue_stats(queue_name)
+        stored_policy = self.store.get_queue_policy(queue_name)
+        return 200, {
+            "queue": queue_name,
+            "stats": stats,
+            "policy": stored_policy or DeadLetterPolicy().to_dict(),
+            "policy_configured": stored_policy is not None,
+            "dead_letter": {
+                "count": int(stats.get("DeadLetter", 0)),
+                "expired": int(stats.get("Expired", 0)),
+                "auto_requeue_limit": (
+                    int(stored_policy.get("auto_requeue", 0))
+                    if isinstance(stored_policy, dict)
+                    else 0
+                ),
+            },
+        }
+
+    def queue_policy_payload(
+        self,
+        queue_name: str,
+        authorization_header: str | None = None,
+        token_header: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """``GET /queues/{name}/policy`` — read dead-letter policy (issue #897)."""
+        _principal, denied = self._authorize_principal(
+            SCOPE_READ, authorization_header, token_header, queue_name=queue_name
+        )
+        if denied is not None:
+            return denied
+        stored = self.store.get_queue_policy(queue_name)
+        return 200, {
+            "queue": queue_name,
+            "policy": stored or DeadLetterPolicy().to_dict(),
+            "configured": stored is not None,
+        }
+
+    def put_queue_policy(
+        self,
+        queue_name: str,
+        body: dict[str, Any],
+        authorization_header: str | None = None,
+        token_header: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """``PUT /queues/{name}/policy`` — validate and upsert policy (issue #897)."""
+        principal, denied = self._authorize_principal(
+            SCOPE_ADMIN, authorization_header, token_header, queue_name=queue_name
+        )
+        if denied is not None:
+            return denied
+        assert principal is not None
+        if not isinstance(body, dict):
+            return 400, {"error": "request body must be a JSON object"}
+        try:
+            policy = DeadLetterPolicy.from_dict(body)
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+        try:
+            canonical = self.store.set_queue_policy(queue_name, policy.to_dict())
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+        self._emit_control_event(
+            "dead_letter_policy_updated",
+            queue=queue_name,
+            auto_requeue=policy.auto_requeue,
+            ttl_seconds=policy.ttl_seconds,
+            notify=policy.notifications_enabled,
+            identity=principal.identity,
+        )
+        return 200, {
+            "status": "upserted",
+            "queue": queue_name,
+            "policy": canonical,
+            "configured": True,
+        }
+
+    def delete_queue_policy(
+        self,
+        queue_name: str,
+        authorization_header: str | None = None,
+        token_header: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """``DELETE /queues/{name}/policy`` — clear dead-letter policy (issue #897)."""
+        principal, denied = self._authorize_principal(
+            SCOPE_ADMIN, authorization_header, token_header, queue_name=queue_name
+        )
+        if denied is not None:
+            return denied
+        assert principal is not None
+        removed = self.store.delete_queue_policy(queue_name)
+        if removed:
+            self._emit_control_event(
+                "dead_letter_policy_deleted",
+                queue=queue_name,
+                identity=principal.identity,
+            )
+        return 200, {"status": "deleted", "queue": queue_name, "removed": removed}
+
+    def evaluate_dead_letter_policies(
+        self, queue_name: str | None = None
+    ) -> dict[str, int]:
+        """Run one synchronous policy evaluation pass (used by background loop and tests)."""
+        target = queue_name or self.config.queue_name
+        return self.dead_letter_engine.tick_queue(target)
+
     def requeue_item(
         self,
         queue_name: str,
@@ -1184,6 +1317,22 @@ def make_handler(app: ServeApp) -> type[BaseHTTPRequestHandler]:
                 return
             if path.startswith("/queues/"):
                 segments = path[len("/queues/") :].strip("/").split("/")
+                if len(segments) == 1 and segments[0]:
+                    status, payload = app.queue_detail_payload(
+                        segments[0],
+                        authorization_header=self.headers.get("Authorization"),
+                        token_header=self.headers.get("X-Auth-Token"),
+                    )
+                    self._send_json(status, payload)
+                    return
+                if len(segments) == 2 and segments[0] and segments[1] == "policy":
+                    status, payload = app.queue_policy_payload(
+                        segments[0],
+                        authorization_header=self.headers.get("Authorization"),
+                        token_header=self.headers.get("X-Auth-Token"),
+                    )
+                    self._send_json(status, payload)
+                    return
                 if len(segments) == 2 and segments[0] and segments[1] == "items":
                     status, payload = app.queue_items_payload(
                         segments[0],
@@ -1351,6 +1500,20 @@ def make_handler(app: ServeApp) -> type[BaseHTTPRequestHandler]:
                 )
                 self._send_json(status, payload)
                 return
+            if path.startswith("/queues/"):
+                segments = path[len("/queues/") :].strip("/").split("/")
+                if len(segments) == 2 and segments[0] and segments[1] == "policy":
+                    body = self._read_json_body()
+                    if body is None:
+                        return
+                    status, payload = app.put_queue_policy(
+                        segments[0],
+                        body,
+                        authorization_header=self.headers.get("Authorization"),
+                        token_header=self.headers.get("X-Auth-Token"),
+                    )
+                    self._send_json(status, payload)
+                    return
             self._send_json(404, {"error": f"unknown path {path}"})
 
         def do_DELETE(self) -> None:  # noqa: N802 (stdlib naming)
@@ -1359,6 +1522,16 @@ def make_handler(app: ServeApp) -> type[BaseHTTPRequestHandler]:
             if denied is not None:
                 self._send_json(*denied)
                 return
+            if path.startswith("/queues/"):
+                segments = path[len("/queues/") :].strip("/").split("/")
+                if len(segments) == 2 and segments[0] and segments[1] == "policy":
+                    status, payload = app.delete_queue_policy(
+                        segments[0],
+                        authorization_header=self.headers.get("Authorization"),
+                        token_header=self.headers.get("X-Auth-Token"),
+                    )
+                    self._send_json(status, payload)
+                    return
             if path.startswith("/schedules/"):
                 name = path[len("/schedules/") :].strip("/")
                 if not name or "/" in name:
@@ -1447,11 +1620,28 @@ def build_server(
 
 def serve(config: ServeConfig, store: Any | None = None) -> int:
     """Run the control-plane server until interrupted. Returns exit code."""
-    httpd, _app = build_server(config, store=store)
+    httpd, app = build_server(config, store=store)
+    stop_event = threading.Event()
+
+    def _policy_loop() -> None:
+        interval = max(0.2, config.dead_letter_poll_seconds)
+        while not stop_event.is_set():
+            try:
+                app.evaluate_dead_letter_policies()
+            except Exception as exc:
+                logger.warning("Dead-letter policy tick failed: %s", exc)
+            stop_event.wait(interval)
+
+    policy_thread = threading.Thread(
+        target=_policy_loop, name="serve-dead-letter-policies", daemon=True
+    )
+    policy_thread.start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         logger.info("Serve interrupted; shutting down")
     finally:
+        stop_event.set()
+        policy_thread.join(timeout=2.0)
         httpd.server_close()
     return 0

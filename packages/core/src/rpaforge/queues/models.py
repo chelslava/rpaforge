@@ -21,6 +21,8 @@ class QueueItemStatus(str, Enum):
     #: daemon only picks ``New``/``Retried`` items, so cancelled items are
     #: never executed.
     CANCELLED = "Cancelled"
+    #: Terminal state for dead-letter items whose policy TTL elapsed (#897).
+    EXPIRED = "Expired"
 
 
 class QueuePriority(str, Enum):
@@ -52,6 +54,9 @@ class QueueItem:
     updated_at: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
+    dl_requeue_count: int = 0
+    dead_lettered_at: str | None = None
+    dl_notified: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert item to dictionary."""

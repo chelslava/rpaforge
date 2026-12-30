@@ -43,6 +43,7 @@ __all__ = [
     "record_activity_duration",
     "record_activity_failure",
     "record_activity_interrupted",
+    "record_queue_dead_letter",
     "record_queue_depth",
     "record_serve_trigger",
     "span",
@@ -213,6 +214,10 @@ def configure(
     _state["trigger_counter"] = otel_meter.create_counter(
         "rpaforge.serve.triggers",
         description="Accepted serve control-plane triggers",
+    )
+    _state["dead_letter_counter"] = otel_meter.create_counter(
+        "rpaforge.queue.dead_letter",
+        description="Dead-letter transitions notified by queue policies",
     )
     _state["llm_token_counter"] = otel_meter.create_counter(
         "rpaforge.llm.tokens",
@@ -486,6 +491,16 @@ def record_serve_trigger(queue_name: str, accepted: bool = True) -> None:
 def record_queue_depth(queue_name: str, depth: int) -> None:
     """Publish the latest pending-item count for ``queue_name``."""
     _queue_depths[queue_name] = int(depth)
+
+
+def record_queue_dead_letter(queue_name: str, reason: str = "dead_letter") -> None:
+    """Increment the dead-letter notification counter when OTel is enabled (#897)."""
+    counter = _state.get("dead_letter_counter")
+    if counter is not None and _state.get("enabled"):
+        counter.add(
+            1,
+            {"rpaforge.queue": queue_name, "rpaforge.dead_letter.reason": reason},
+        )
 
 
 def record_run_llm_cost(process_name: str, cost_usd: float | None) -> None:
