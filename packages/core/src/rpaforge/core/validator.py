@@ -17,6 +17,9 @@ __all__ = [
     "ValidationErrorItem",
     "ValidationResult",
     "ProcessValidator",
+    "parse_retry_interval_ms",
+    "resolve_retry_scope_nodes",
+    "retry_scope_member_body_ids",
     "validate_diagram",
     "validate_process",
 ]
@@ -131,6 +134,101 @@ def _block_data(node: dict[str, Any]) -> dict[str, Any]:
         return {}
     block_data = data.get("blockData")
     return block_data if isinstance(block_data, dict) else {}
+
+
+RETRY_SCOPE_DEFAULT_COUNT = 3
+RETRY_SCOPE_DEFAULT_INTERVAL_MS = 2000
+RETRY_SCOPE_MAX_COUNT = 100
+
+_RETRY_INTERVAL_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(ms|s|m)?\s*$", re.IGNORECASE)
+
+
+def parse_retry_interval_ms(value: Any) -> int:
+    """Parse a retry interval ('500ms', '2s', '1m', numeric seconds) to ms.
+
+    Raises ``ValueError`` for malformed or negative values; ``0`` is allowed
+    (the executor clamps sleeps to >=1ms).
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"retryInterval must be a duration, got {value!r}")
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+        if (
+            seconds != seconds
+            or seconds in (float("inf"), float("-inf"))
+            or seconds < 0
+        ):
+            raise ValueError(
+                f"retryInterval must be a non-negative duration, got {value!r}"
+            )
+        return int(round(seconds * 1000))
+    if not isinstance(value, str):
+        raise ValueError(
+            f"retryInterval must be a duration string, got {type(value).__name__}"
+        )
+    match = _RETRY_INTERVAL_RE.match(value)
+    if not match:
+        raise ValueError(
+            f"invalid retryInterval {value!r} (expected e.g. '500ms', '2s', '1m')"
+        )
+    number = float(match.group(1))
+    unit = (match.group(2) or "s").lower()
+    multiplier = {"ms": 1.0, "s": 1000.0, "m": 60000.0}[unit]
+    return int(round(number * multiplier))
+
+
+def retry_scope_member_body_ids(
+    node_id: str,
+    nodes: dict[str, Any],
+    graph: dict[str, list[tuple[str, str | None]]],
+) -> list[str]:
+    """Raw member node ids of a retry-scope: explicit ``body`` list or direct successors."""
+    block_data = _block_data(nodes.get(node_id, {}))
+    raw_body = block_data.get("body")
+    if isinstance(raw_body, list):
+        explicit = [entry for entry in raw_body if isinstance(entry, str) and entry]
+        if explicit:
+            seen: set[str] = set()
+            ordered: list[str] = []
+            for entry in explicit:
+                if entry not in seen:
+                    seen.add(entry)
+                    ordered.append(entry)
+            return ordered
+    direct: list[str] = []
+    for target, _handle in graph.get(node_id, []):
+        if target not in direct:
+            direct.append(target)
+    return direct
+
+
+def resolve_retry_scope_nodes(
+    node_id: str,
+    nodes: dict[str, Any],
+    graph: dict[str, list[tuple[str, str | None]]],
+) -> tuple[list[str], list[str]]:
+    """Resolve ``(body_node_ids, continuation_target_ids)`` for a retry-scope (#898).
+
+    Explicit ``blockData.body`` lists members by id; without it, direct output
+    successors form the scope body. Continuation nodes are every neighbor of
+    the wrapper or its body that lies outside the body set, in deterministic
+    edge order, so downstream flow neither duplicates nor stays trapped inside.
+    """
+    body_ids = retry_scope_member_body_ids(node_id, nodes, graph)
+    body_set = set(body_ids)
+    continuation: list[str] = []
+    for target, _handle in graph.get(node_id, []):
+        if target not in body_set and target != node_id and target not in continuation:
+            continuation.append(target)
+    for member_id in body_ids:
+        for target, _handle in graph.get(member_id, []):
+            if (
+                target not in body_set
+                and target != node_id
+                and target not in continuation
+            ):
+                continuation.append(target)
+    return body_ids, continuation
 
 
 class ProcessValidator:
@@ -330,12 +428,21 @@ class ProcessValidator:
         edge_map: dict[str, list[tuple[str, str | None, str]]],
     ) -> None:
         """Validate that block-specific connection requirements are met."""
+        graph = {
+            nid: [(target, handle) for target, handle, _eid in edges]
+            for nid, edges in edge_map.items()
+        }
         for node_id, node in nodes_dict.items():
             block_data = _block_data(node)
             block_type = block_data.get("type", "")
 
             successors = edge_map.get(node_id, [])
-            if not successors and block_type not in ("while", "for-each", "parallel"):
+            if not successors and block_type not in (
+                "while",
+                "for-each",
+                "parallel",
+                "retry-scope",
+            ):
                 continue
 
             if block_type == "if":
@@ -383,6 +490,9 @@ class ProcessValidator:
             elif block_type == "parallel":
                 self._check_parallel_node(node_id, block_data, successors)
 
+            elif block_type == "retry-scope":
+                self._check_retry_scope_node(node_id, block_data, nodes_dict, graph)
+
             elif block_type == "llm-decision":
                 self._check_llm_decision_node(node_id, block_data, successors)
 
@@ -391,6 +501,119 @@ class ProcessValidator:
 
             elif block_type == "approval":
                 self._check_approval_node(node_id, block_data)
+
+    def _check_retry_scope_node(
+        self,
+        node_id: str,
+        block_data: dict[str, Any],
+        nodes_dict: dict[str, dict],
+        graph: dict[str, list[tuple[str, str | None]]],
+    ) -> None:
+        """Fail loudly when a retry-scope cannot map to executor retry settings (#898)."""
+        retry_count = block_data.get("retryCount")
+        if retry_count is None:
+            retry_count = RETRY_SCOPE_DEFAULT_COUNT
+        if (
+            isinstance(retry_count, bool)
+            or not isinstance(retry_count, int)
+            or not (0 <= retry_count <= RETRY_SCOPE_MAX_COUNT)
+        ):
+            self._result.add_error(
+                f"Retry scope '{node_id}' retryCount must be an integer between "
+                f"0 and {RETRY_SCOPE_MAX_COUNT}",
+                node_id=node_id,
+                error_type="INVALID_RETRY_SCOPE",
+            )
+
+        raw_interval = block_data.get("retryInterval")
+        if raw_interval is not None and raw_interval != "":
+            try:
+                parse_retry_interval_ms(raw_interval)
+            except ValueError as exc:
+                self._result.add_error(
+                    f"Retry scope '{node_id}' has invalid retryInterval: {exc}",
+                    node_id=node_id,
+                    error_type="INVALID_RETRY_INTERVAL",
+                )
+
+        condition = block_data.get("condition")
+        if condition is not None and (
+            not isinstance(condition, str) or condition.strip()
+        ):
+            self._result.add_error(
+                f"Retry scope '{node_id}' stop 'condition' is not supported by "
+                "executor retry settings; remove the condition so activities "
+                "retry on failure",
+                node_id=node_id,
+                error_type="UNSUPPORTED_RETRY_SCOPE",
+            )
+
+        for key in ("continue_on_error", "continueOnError"):
+            if (
+                key in block_data
+                and block_data[key] is not None
+                and not isinstance(block_data[key], bool)
+            ):
+                self._result.add_error(
+                    f"Retry scope '{node_id}' {key} must be a boolean",
+                    node_id=node_id,
+                    error_type="INVALID_RETRY_SCOPE",
+                )
+
+        raw_body = block_data.get("body")
+        if raw_body is not None and not isinstance(raw_body, list):
+            self._result.add_error(
+                f"Retry scope '{node_id}' body must be a list of node ids",
+                node_id=node_id,
+                error_type="INVALID_RETRY_SCOPE",
+            )
+            return
+        if isinstance(raw_body, list):
+            for entry in raw_body:
+                if not isinstance(entry, str) or not entry:
+                    self._result.add_error(
+                        f"Retry scope '{node_id}' body entries must be non-empty node ids",
+                        node_id=node_id,
+                        error_type="INVALID_RETRY_SCOPE",
+                    )
+                    return
+                if entry not in nodes_dict:
+                    self._result.add_error(
+                        f"Retry scope '{node_id}' body references unknown node '{entry}'",
+                        node_id=node_id,
+                        error_type="INVALID_RETRY_SCOPE",
+                    )
+                elif entry == node_id:
+                    self._result.add_error(
+                        f"Retry scope '{node_id}' cannot list itself in body",
+                        node_id=node_id,
+                        error_type="INVALID_RETRY_SCOPE",
+                    )
+
+        body_ids, _ = resolve_retry_scope_nodes(node_id, nodes_dict, graph)
+        if not body_ids:
+            self._result.add_error(
+                f"Retry scope '{node_id}' has an empty body (nothing to retry)",
+                node_id=node_id,
+                error_type="EMPTY_RETRY_SCOPE",
+            )
+            return
+
+        allowed_body_types = {"activity", "throw"}
+        for member_id in body_ids:
+            member = nodes_dict.get(member_id)
+            if member is None:
+                continue  # already reported above
+            member_type = _block_data(member).get("type", "")
+            if member_type not in allowed_body_types:
+                self._result.add_error(
+                    f"Retry scope '{node_id}' body member '{member_id}' has block type "
+                    f"'{member_type}'; executor retry settings can only wrap "
+                    "individual 'activity' (or 'throw') blocks — nested control-flow "
+                    "blocks cannot be retried as one unit",
+                    node_id=node_id,
+                    error_type="UNSUPPORTED_RETRY_SCOPE",
+                )
 
     def _check_parallel_node(
         self,
@@ -560,11 +783,23 @@ class ProcessValidator:
         in_degree: dict[str, int],
     ) -> None:
         """Check for orphaned nodes (no connections)."""
+        referenced_body_ids: set[str] = set()
+        for node in nodes_dict.values():
+            block_data = _block_data(node)
+            if block_data.get("type") == "retry-scope":
+                raw_body = block_data.get("body")
+                if isinstance(raw_body, list):
+                    referenced_body_ids.update(
+                        entry for entry in raw_body if isinstance(entry, str) and entry
+                    )
+
         for node_id, node in nodes_dict.items():
             block_data = _block_data(node)
             block_type = block_data.get("type", "")
 
             if block_type in ("start", "end", "comment", "frame"):
+                continue
+            if node_id in referenced_body_ids:
                 continue
 
             has_outgoing = bool(edge_map.get(node_id, []))

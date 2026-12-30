@@ -14,6 +14,11 @@ import keyword
 import re
 from typing import Any
 
+from rpaforge.core.validator import (
+    parse_retry_interval_ms,
+    resolve_retry_scope_nodes,
+)
+
 _SURROGATE_PATTERN = re.compile(r"[\ud800-\udfff]")
 
 MAX_STRING_LENGTH = 10240
@@ -154,6 +159,7 @@ class PythonCodeGenerator:
         self._node_line_tracking: list[tuple[int, int, str]] = []
         self._diagram_metadata_by_id: dict[str, dict[str, Any]] = {}
         self._sub_diagram_imports: set[str] = set()
+        self._needs_time: bool = False
         self._diagram_hash: str | None = None
         self._cached_output: str | None = None
         self._current_line: int = 0
@@ -199,6 +205,7 @@ class PythonCodeGenerator:
         self._node_line_tracking = []
         self._diagram_metadata_by_id = {}
         self._sub_diagram_imports = set()
+        self._needs_time = False
         self._diagram_hash = diagram_hash
         self._current_line = 0
 
@@ -265,6 +272,9 @@ class PythonCodeGenerator:
             lines.append("")
 
         imports = sorted(self._sub_diagram_imports)
+        if self._needs_time:
+            lines.append("import time")
+            lines.append("")
         if imports:
             for imp in imports:
                 lines.append(imp)
@@ -438,41 +448,22 @@ class PythonCodeGenerator:
                 stop_node=stop_node,
             )
 
+        if block_type == "retry-scope":
+            return self._generate_retry_scope_node(
+                node_id=node_id,
+                block_data=block_data,
+                nodes=nodes,
+                graph=graph,
+                visited=visited,
+                indent=indent,
+                stop_node=stop_node,
+            )
+
         handler = self._get_block_handler(block_type)
         if block_type == "activity":
-            activity_data = data.get("activity", block_data.get("activity", "Log"))
-            activity_values = data.get("activityValues", {})
-            params = block_data.get("params", {})
-            block_args = block_data.get("args", [])
-            if block_args:
-                args = block_args
-            elif activity_values:
-                activity_def = data.get("activity") or {}
-                if isinstance(activity_def, dict):
-                    params_meta = {p["name"]: p for p in activity_def.get("params", [])}
-                else:
-                    params_meta = {}
-                args = []
-                for param_name, value in activity_values.items():
-                    if params_meta.get(param_name, {}).get("variadic") and isinstance(
-                        value, list
-                    ):
-                        args.extend(value)
-                    else:
-                        args.append(value)
-            elif params:
-                args = list(params.values())
-            else:
-                args = []
-            enriched_block_data = {
-                **block_data,
-                "activity": activity_data,
-                "args": args,
-                "output_variable": data.get(
-                    "outputVariable", block_data.get("output_variable", "")
-                ),
-            }
-            node_lines = handler(enriched_block_data, prefix, indent)
+            node_lines = handler(
+                self._enrich_activity_block_data(data, block_data), prefix, indent
+            )
         else:
             node_lines = handler(block_data, prefix, indent)
 
@@ -494,6 +485,125 @@ class PythonCodeGenerator:
                     )
                 )
 
+        return lines
+
+    @staticmethod
+    def _enrich_activity_block_data(
+        data: dict[str, Any], block_data: dict[str, Any]
+    ) -> dict[str, Any]:
+        activity_data = data.get("activity", block_data.get("activity", "Log"))
+        activity_values = data.get("activityValues", {})
+        params = block_data.get("params", {})
+        block_args = block_data.get("args", [])
+        if block_args:
+            args = block_args
+        elif activity_values:
+            activity_def = data.get("activity") or {}
+            if isinstance(activity_def, dict):
+                params_meta = {p["name"]: p for p in activity_def.get("params", [])}
+            else:
+                params_meta = {}
+            args = []
+            for param_name, value in activity_values.items():
+                if params_meta.get(param_name, {}).get("variadic") and isinstance(
+                    value, list
+                ):
+                    args.extend(value)
+                else:
+                    args.append(value)
+        elif params:
+            args = list(params.values())
+        else:
+            args = []
+        return {
+            **block_data,
+            "activity": activity_data,
+            "args": args,
+            "output_variable": data.get(
+                "outputVariable", block_data.get("output_variable", "")
+            ),
+        }
+
+    def _generate_retry_scope_member_lines(
+        self,
+        member_id: str,
+        nodes: dict[str, Any],
+        visited: set[str],
+        indent_level: int,
+    ) -> list[str]:
+        """Emit code for one retry-scope body member without walking its successors."""
+        visited.add(member_id)
+        member = nodes.get(member_id) or {}
+        data = member.get("data", {})
+        block_data = data.get("blockData", {})
+        block_type = block_data.get("type", "activity")
+        prefix = self._indent * indent_level
+        if block_type == "activity":
+            return self._handle_activity(
+                self._enrich_activity_block_data(data, block_data), prefix, indent_level
+            )
+        if block_type == "throw":
+            return self._handle_throw(block_data, prefix, indent_level)
+        return []
+
+    def _generate_retry_scope_node(
+        self,
+        node_id: str,
+        block_data: dict[str, Any],
+        nodes: dict[str, Any],
+        graph: dict[str, list[tuple[str, str | None]]],
+        visited: set[str],
+        indent: int,
+        stop_node: str | None = None,
+    ) -> list[str]:
+        """Emit a Python retry loop for a ``retry-scope`` block (issue #898)."""
+        self._needs_time = True
+        retry_count = block_data.get("retryCount")
+        retry_count = 3 if retry_count is None else max(0, int(retry_count))
+        attempts = retry_count + 1
+        raw_interval = block_data.get("retryInterval")
+        interval_ms = parse_retry_interval_ms(
+            "2s" if raw_interval is None or raw_interval == "" else raw_interval
+        )
+        interval_s = interval_ms / 1000.0
+
+        body_ids, cont_ids = resolve_retry_scope_nodes(node_id, nodes, graph)
+        prefix = self._indent * indent
+        inner1 = self._indent * (indent + 1)
+        inner2 = self._indent * (indent + 2)
+        inner3 = self._indent * (indent + 3)
+        loop_var = f"_retry_attempt_{_sanitize_identifier_impl(node_id).lower()}"
+
+        lines = [
+            f"{prefix}# Retry scope: {retry_count} retries, interval {interval_ms}ms",
+            f"{prefix}for {loop_var} in range({attempts}):",
+            f"{inner1}try:",
+        ]
+        body_lines: list[str] = []
+        for member_id in body_ids:
+            body_lines.extend(
+                self._generate_retry_scope_member_lines(
+                    member_id, nodes, visited, indent + 2
+                )
+            )
+        lines.extend(body_lines or [f"{inner2}pass"])
+        lines.append(f"{inner2}break")
+        lines.append(f"{inner1}except Exception:")
+        lines.append(f"{inner2}if {loop_var} == {attempts - 1}:")
+        lines.append(f"{inner3}raise")
+        lines.append(f"{inner2}time.sleep({interval_s!r})")
+
+        for next_id in cont_ids:
+            lines.extend(
+                self._generate_node(
+                    next_id,
+                    nodes,
+                    graph,
+                    visited,
+                    indent,
+                    stop_node=stop_node,
+                )
+            )
         return lines
 
     def _generate_if_node(

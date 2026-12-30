@@ -28,6 +28,8 @@ from rpaforge.core.validation import validate_variable_name
 from rpaforge.core.validator import (
     ProcessValidator,
     ValidationResult,
+    parse_retry_interval_ms,
+    resolve_retry_scope_nodes,
 )
 from rpaforge.core.validator import (
     ValidationError as DiagramValidationError,
@@ -234,6 +236,16 @@ class DiagramConverter:
                 )
                 if merge and merge not in branch_visited:
                     stack.append((merge, branch_visited.copy(), stop_node))
+
+            elif block_type == "retry-scope":
+                items, body_ids, cont_ids = self._build_retry_scope_items(
+                    node_id, nodes, graph
+                )
+                task.activities.extend(items)
+                branch_with_body = branch_visited | set(body_ids)
+                for next_id in reversed(cont_ids):
+                    if next_id not in branch_visited:
+                        stack.append((next_id, branch_with_body.copy(), stop_node))
 
             elif block_type == "llm-decision":
                 decision = self._build_llm_decision_group(node_id, nodes, graph)
@@ -470,6 +482,16 @@ class DiagramConverter:
                 if merge and merge != stop and merge not in branch_visited:
                     stack.append((merge, branch_visited.copy(), stop))
 
+            elif block_type == "retry-scope":
+                items, body_ids, cont_ids = self._build_retry_scope_items(
+                    node_id, nodes, graph
+                )
+                activities.extend(items)
+                branch_with_body = branch_visited | set(body_ids)
+                for next_id in cont_ids:
+                    if next_id != stop and next_id not in branch_visited:
+                        stack.append((next_id, branch_with_body.copy(), stop))
+
             elif block_type == "llm-decision":
                 nested = self._build_llm_decision_group(node_id, nodes, graph)
                 activities.append(nested)
@@ -498,6 +520,59 @@ class DiagramConverter:
                         stack.append((next_id, branch_visited.copy(), stop))
 
         return activities
+
+    def _build_retry_scope_items(
+        self,
+        node_id: str,
+        nodes: dict[str, Any],
+        graph: dict[str, list[tuple[str, str | None]]],
+    ) -> tuple[list[Any], list[str], list[str]]:
+        """Map a ``retry-scope`` block onto executor per-activity retry settings (#898).
+
+        Returns ``(body_activities, body_node_ids, continuation_targets)`` so
+        both topology walkers keep the scope's continuation outside the body
+        and never re-visit scope members.
+        """
+        block_data = nodes.get(node_id, {}).get("data", {}).get("blockData", {})
+        retry_count = block_data.get("retryCount")
+        if retry_count is None:
+            retry_count = 3
+        raw_interval = block_data.get("retryInterval")
+        interval_ms = parse_retry_interval_ms(
+            "2s" if raw_interval is None or raw_interval == "" else raw_interval
+        )
+        raw_coe = block_data.get("continue_on_error", block_data.get("continueOnError"))
+        continue_on_error = bool(raw_coe) if raw_coe is not None else None
+
+        body_ids, continuation_ids = resolve_retry_scope_nodes(node_id, nodes, graph)
+        items: list[Any] = []
+        for member_id in body_ids:
+            member = nodes.get(member_id)
+            if member is None:
+                raise DiagramValidationError(
+                    f"Retry scope '{node_id}' references missing body node '{member_id}'"
+                )
+            mdata = member.get("data", {})
+            mtype = mdata.get("blockData", {}).get("type", "activity")
+            member_items: list[ActivityCall] = []
+            if mtype == "activity":
+                act = self._create_activity(member)
+                if act is not None:
+                    member_items.append(act)
+            elif mtype == "throw":
+                throw_act = self._create_throw_activity(member)
+                if throw_act is not None:
+                    member_items.append(throw_act)
+
+            for item in member_items:
+                item.retry_count = int(retry_count)
+                item.retry_delay_ms = interval_ms
+                item.retry_backoff = 1.0
+                if continue_on_error is not None:
+                    item.continue_on_error = continue_on_error
+                items.append(item)
+
+        return items, body_ids, continuation_ids
 
     def _build_try_catch_group(
         self,
