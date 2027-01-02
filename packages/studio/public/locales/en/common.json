@@ -1709,6 +1709,17 @@
       "autoRefresh5": "Every 5 s",
       "autoRefresh15": "Every 15 s"
     },
+    "fleet": {
+      "open": "Compare hosts",
+      "close": "Single host view",
+      "hostFilter": "Filter by host",
+      "allHosts": "All hosts",
+      "queue": "Queue",
+      "compareTitle": "Queue status and duration by host",
+      "runsTitle": "Runs across hosts",
+      "empty": "No runs found across selected hosts.",
+      "detailForHost": "Run detail on {{host}}"
+    },
     "queues": {
       "refresh": "Refresh",
       "queueLabel": "Queue: {{queue}}",

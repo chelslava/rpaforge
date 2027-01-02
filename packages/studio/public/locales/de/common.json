@@ -1710,6 +1710,17 @@
       "autoRefresh5": "Alle 5 s",
       "autoRefresh15": "Alle 15 s"
     },
+    "fleet": {
+      "open": "Hosts vergleichen",
+      "close": "Einzel-Host-Ansicht",
+      "hostFilter": "Nach Host filtern",
+      "allHosts": "Alle Hosts",
+      "queue": "Warteschlange",
+      "compareTitle": "Status und Dauer je Warteschlange nach Host",
+      "runsTitle": "Läufe auf allen Hosts",
+      "empty": "Keine Läufe auf den ausgewählten Hosts gefunden.",
+      "detailForHost": "Laufdetails auf {{host}}"
+    },
     "queues": {
       "refresh": "Aktualisieren",
       "queueLabel": "Warteschlange: {{queue}}",

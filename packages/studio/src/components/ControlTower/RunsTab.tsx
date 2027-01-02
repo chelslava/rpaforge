@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { FiPlay, FiRefreshCw } from 'react-icons/fi';
 import { useOrchestratorStore, type ServeRun } from '../../stores/orchestratorStore';
 import LogTail from './LogTail';
+import FleetRunsPanel from './FleetRunsPanel';
 import { toDisplayString } from '../../utils/toDisplayString';
 
 const STATUS_OPTIONS = ['', 'running', 'success', 'failed', 'cancelled'] as const;
@@ -109,6 +110,7 @@ const RunsTab: React.FC = () => {
   const policiesSupported = useOrchestratorStore((s) => s.policiesSupported);
   const refreshPolicies = useOrchestratorStore((s) => s.refreshPolicies);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [fleetView, setFleetView] = useState(false);
   const [runFormOpen, setRunFormOpen] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState<'off' | '5' | '15'>('off');
   const [diagramPath, setDiagramPath] = useState('');
@@ -162,6 +164,27 @@ const RunsTab: React.FC = () => {
     ? policyName
     : '';
 
+  if (fleetView) {
+    return (
+      <div className="flex h-full flex-col gap-2">
+        <div>
+          <button
+            type="button"
+            data-testid="orchestrator-fleet-toggle"
+            aria-pressed={true}
+            onClick={() => setFleetView(false)}
+            className="rounded bg-blue-600/20 px-2 py-1 text-xs text-blue-400"
+          >
+            {t('orchestrator.fleet.close')}
+          </button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-auto">
+          <FleetRunsPanel />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full gap-4">
       <div className="flex w-1/2 flex-col">
@@ -198,6 +221,15 @@ const RunsTab: React.FC = () => {
           >
             <FiRefreshCw className={`h-3 w-3 ${runsLoading ? 'animate-spin' : ''}`} />
             {t('orchestrator.runs.refresh')}
+          </button>
+          <button
+            type="button"
+            data-testid="orchestrator-fleet-toggle"
+            aria-pressed={false}
+            onClick={() => setFleetView(true)}
+            className="rounded px-2 py-1 text-xs text-ui-text-muted hover:bg-ui-surface-hover"
+          >
+            {t('orchestrator.fleet.open')}
           </button>
           <button
             type="button"

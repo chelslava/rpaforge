@@ -10,6 +10,8 @@ const LIVE_POLL_MS = 1500;
 
 interface LogTailProps {
   itemId: string;
+  /** Host connection to tail from; defaults to the active connection. */
+  connectionId?: string;
 }
 
 /**
@@ -18,7 +20,7 @@ interface LogTailProps {
  * over IPC and complete lines arrive as chunks; when the stream errors or
  * the bridge lacks streaming, this falls back to fixed-cadence polling.
  */
-const LogTail: React.FC<LogTailProps> = ({ itemId }) => {
+const LogTail: React.FC<LogTailProps> = ({ itemId, connectionId }) => {
   const { t } = useTranslation('common');
   const fetchLogs = useOrchestratorStore((s) => s.fetchLogs);
   const [lines, setLines] = useState<string[]>([]);
@@ -34,7 +36,10 @@ const LogTail: React.FC<LogTailProps> = ({ itemId }) => {
 
   const refresh = useCallback(async () => {
     try {
-      const result = await fetchLogs(itemId, tailSize);
+      const result =
+        connectionId !== undefined
+          ? await fetchLogs(itemId, tailSize, connectionId)
+          : await fetchLogs(itemId, tailSize);
       if (result.status === 404) {
         setMissing(true);
         setLines([]);
@@ -45,7 +50,7 @@ const LogTail: React.FC<LogTailProps> = ({ itemId }) => {
     } catch {
       // Transient proxy/network hiccup: keep previous lines, retry next tick.
     }
-  }, [fetchLogs, itemId, tailSize]);
+  }, [fetchLogs, itemId, tailSize, connectionId]);
 
   const handleChunk = useCallback((chunk: OrchestratorLogStreamChunk) => {
     if (chunk.error) {
@@ -85,13 +90,16 @@ const LogTail: React.FC<LogTailProps> = ({ itemId }) => {
     setLines([]);
     lineBuffer.current = '';
     stickToBottom.current = true;
-    const unsubscribe = useOrchestratorStore
-      .getState()
-      .subscribeRunLogs(itemId, handleChunk);
+    const unsubscribe =
+      connectionId !== undefined
+        ? useOrchestratorStore
+            .getState()
+            .subscribeRunLogs(itemId, handleChunk, connectionId)
+        : useOrchestratorStore.getState().subscribeRunLogs(itemId, handleChunk);
     return () => {
       unsubscribe();
     };
-  }, [live, streamFailed, itemId, handleChunk]);
+  }, [live, streamFailed, itemId, connectionId, handleChunk]);
 
   useEffect(() => {
     // Fallback: stream unavailable — near-real-time via the tail endpoint.

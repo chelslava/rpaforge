@@ -1709,6 +1709,17 @@
       "autoRefresh5": "Toutes les 5 s",
       "autoRefresh15": "Toutes les 15 s"
     },
+    "fleet": {
+      "open": "Comparer les hôtes",
+      "close": "Vue mono-hôte",
+      "hostFilter": "Filtrer par hôte",
+      "allHosts": "Tous les hôtes",
+      "queue": "File",
+      "compareTitle": "Statut et durée par file selon l'hôte",
+      "runsTitle": "Exécutions sur les hôtes",
+      "empty": "Aucune exécution trouvée sur les hôtes sélectionnés.",
+      "detailForHost": "Détails de l'exécution sur {{host}}"
+    },
     "queues": {
       "refresh": "Rafraîchir",
       "queueLabel": "File : {{queue}}",

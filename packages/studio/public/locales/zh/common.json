@@ -1710,6 +1710,17 @@
       "autoRefresh5": "每 5 秒",
       "autoRefresh15": "每 15 秒"
     },
+    "fleet": {
+      "open": "对比主机",
+      "close": "单主机视图",
+      "hostFilter": "按主机筛选",
+      "allHosts": "所有主机",
+      "queue": "队列",
+      "compareTitle": "各主机队列状态与时长对比",
+      "runsTitle": "跨主机运行记录",
+      "empty": "在选定的主机上未找到运行记录。",
+      "detailForHost": "{{host}} 上的运行详情"
+    },
     "queues": {
       "refresh": "刷新",
       "queueLabel": "队列：{{queue}}",

@@ -37,6 +37,11 @@ export interface ServeRun {
   steps?: Array<Record<string, unknown>>;
 }
 
+export interface FleetRun extends ServeRun {
+  hostId: string;
+  hostName: string;
+}
+
 export interface ServeSchedule {
   name: string;
   cron: string;
@@ -161,6 +166,9 @@ interface OrchestratorState {
   runsFilter: string | null;
   runsLoading: boolean;
   runsError: string | null;
+  fleetRuns: FleetRun[];
+  fleetHostErrors: Record<string, string>;
+  fleetLoading: boolean;
   runDetail: ServeRun | null;
   runDetailLoading: boolean;
   schedules: ServeSchedule[];
@@ -194,9 +202,17 @@ interface OrchestratorState {
   setActiveConnection: (id: string | null) => void;
   checkHealth: (connectionId: string) => Promise<ConnectionHealth>;
   refreshRuns: (options?: { limit?: number; status?: string | null }) => Promise<void>;
+  refreshAllHostsRuns: (options?: {
+    limit?: number;
+    status?: string | null;
+  }) => Promise<void>;
   setRunsFilter: (status: string | null) => void;
-  fetchRunDetail: (itemId: string) => Promise<void>;
-  fetchLogs: (itemId: string, tail?: number) => Promise<LogTailResult>;
+  fetchRunDetail: (itemId: string, connectionId?: string) => Promise<void>;
+  fetchLogs: (
+    itemId: string,
+    tail?: number,
+    connectionId?: string,
+  ) => Promise<LogTailResult>;
   cancelRun: (itemId: string) => Promise<'cancelled' | 'cancel_requested'>;
   triggerRun: (diagramPath: string, policyName?: string) => Promise<{ item_id: string; queue: string }>;
   refreshPolicies: () => Promise<void>;
@@ -208,6 +224,7 @@ interface OrchestratorState {
   subscribeRunLogs: (
     itemId: string,
     onChunk: (chunk: OrchestratorLogStreamChunk) => void,
+    connectionId?: string,
   ) => () => void;
   requeueItem: (itemId: string) => Promise<void>;
   requeueAllDeadLetter: () => Promise<void>;
@@ -239,6 +256,9 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
   runsFilter: null,
   runsLoading: false,
   runsError: null,
+  fleetRuns: [],
+  fleetHostErrors: {},
+  fleetLoading: false,
   runDetail: null,
   runDetailLoading: false,
   schedules: [],
@@ -415,17 +435,91 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
     }
   },
 
+  refreshAllHostsRuns: async (options) => {
+    const { connections } = get();
+    if (!connections.length) {
+      set({ fleetRuns: [], fleetHostErrors: {}, fleetLoading: false });
+      return;
+    }
+    set({ fleetLoading: true });
+    const limit = options?.limit ?? 25;
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (options?.status) {
+      params.set('status', options.status);
+    }
+
+    const outcomes = await Promise.all(
+      connections.map(async (conn) => {
+        try {
+          const payload = await proxyJson<{ runs: ServeRun[] }>(
+            conn.id,
+            'GET',
+            `/runs?${params.toString()}`,
+          );
+          return {
+            connId: conn.id,
+            runs: (payload.runs ?? []).map((run) => ({
+              ...run,
+              hostId: conn.id,
+              hostName: conn.name || conn.baseUrl,
+            })),
+            error: null as string | null,
+            health: 'healthy' as ConnectionHealth,
+          };
+        } catch (error) {
+          const status =
+            error instanceof OrchestratorRequestError ? error.status : null;
+          const health: ConnectionHealth =
+            status === 401 || status === 403 ? 'auth-error' : 'unreachable';
+          return {
+            connId: conn.id,
+            runs: [] as FleetRun[],
+            error:
+              error instanceof Error ? error.message : 'Failed to load host runs',
+            health,
+          };
+        }
+      }),
+    );
+
+    set((state) => {
+      const health = { ...state.health };
+      const healthMessage = { ...state.healthMessage };
+      const fleetHostErrors: Record<string, string> = {};
+      for (const outcome of outcomes) {
+        health[outcome.connId] = outcome.health;
+        if (outcome.error !== null) {
+          fleetHostErrors[outcome.connId] = outcome.error;
+          healthMessage[outcome.connId] = outcome.error;
+        } else {
+          delete healthMessage[outcome.connId];
+        }
+      }
+      return {
+        fleetRuns: outcomes.flatMap((o) => o.runs),
+        fleetHostErrors,
+        fleetLoading: false,
+        health,
+        healthMessage,
+      };
+    });
+  },
+
   setRunsFilter: (status) => {
     set({ runsFilter: status });
     void get().refreshRuns({ status });
   },
 
-  fetchRunDetail: async (itemId) => {
-    const connectionId = get().activeConnectionId;
+  fetchRunDetail: async (itemId, targetConnectionId) => {
+    const connectionId = targetConnectionId ?? get().activeConnectionId;
     if (!connectionId) return;
     set({ runDetailLoading: true });
     try {
-      const detail = await proxyJson<ServeRun>(connectionId, 'GET', `/runs/${itemId}`);
+      const detail = await proxyJson<ServeRun>(
+        connectionId,
+        'GET',
+        `/runs/${itemId}`,
+      );
       set({ runDetail: detail, runDetailLoading: false });
     } catch (error) {
       set({
@@ -435,8 +529,8 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
     }
   },
 
-  fetchLogs: async (itemId, tail = 200) => {
-    const connectionId = get().activeConnectionId;
+  fetchLogs: async (itemId, tail = 200, targetConnectionId) => {
+    const connectionId = targetConnectionId ?? get().activeConnectionId;
     if (!connectionId) {
       return { lines: [], status: 0 };
     }
@@ -669,7 +763,7 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
     return result;
   },
 
-  subscribeRunLogs: (itemId, onChunk) => {
+  subscribeRunLogs: (itemId, onChunk, targetConnectionId) => {
     const api = (
       window as unknown as {
         rpaforge?: {
@@ -692,7 +786,7 @@ export const useOrchestratorStore = create<OrchestratorState>((set, get) => ({
       onChunk({ itemId, error: 'log streaming is unavailable' });
       return () => undefined;
     }
-    const connectionId = get().activeConnectionId;
+    const connectionId = targetConnectionId ?? get().activeConnectionId;
     if (!connectionId) {
       onChunk({ itemId, error: 'no active daemon connection' });
       return () => undefined;

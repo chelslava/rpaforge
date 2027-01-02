@@ -84,6 +84,9 @@ const resetStore = () => {
     queuePolicyConfigured: false,
     queuePolicyLoading: false,
     queuePolicyError: null,
+    fleetRuns: [],
+    fleetHostErrors: {},
+    fleetLoading: false,
     policies: [],
     policiesLoading: false,
     policiesSupported: true,
@@ -568,5 +571,110 @@ describe('dead-letter policy store actions (issue #897)', () => {
       path: '/queues/jobs/policy',
     });
     expect(useOrchestratorStore.getState().queuePolicyConfigured).toBe(false);
+  });
+});
+
+
+describe('cross-host runs store actions (issue #899)', () => {
+  beforeEach(() => {
+    proxyMock.mockReset();
+    resetStore();
+    useOrchestratorStore.setState({
+      connections: [
+        { id: 'conn-1', name: 'alpha', baseUrl: 'http://host-a:8765', hasToken: true },
+        { id: 'conn-2', name: 'beta', baseUrl: 'http://host-b:8765', hasToken: true },
+        { id: 'conn-3', name: 'gamma', baseUrl: 'http://host-c:8765', hasToken: true },
+      ],
+      activeConnectionId: 'conn-1',
+    });
+  });
+
+  const makeRun = (itemId: string, queue = 'jobs') => ({
+    item_id: itemId,
+    queue_name: queue,
+    run_id: `run-${itemId}`,
+    diagram_path: 'job.process',
+    status: 'success',
+    exit_code: 0,
+    started_at: '2026-12-30T08:00:00Z',
+    finished_at: '2026-12-30T08:00:01Z',
+    audit_path: null,
+    error: null,
+  });
+
+  test('refreshAllHostsRuns fetches each host in parallel, tags host identity and degrades per host', async () => {
+    proxyMock.mockImplementation(async (request) => {
+      if (request.connectionId === 'conn-1') {
+        return jsonResponse({ runs: [makeRun('a-1')] });
+      }
+      if (request.connectionId === 'conn-2') {
+        return jsonResponse({ runs: [makeRun('b-1')] });
+      }
+      return jsonResponse({ error: 'connection refused' }, 503);
+    });
+
+    await useOrchestratorStore.getState().refreshAllHostsRuns({ limit: 10 });
+
+    expect(proxyMock).toHaveBeenCalledTimes(3);
+    expect(proxyMock).toHaveBeenCalledWith({
+      connectionId: 'conn-1',
+      method: 'GET',
+      path: '/runs?limit=10',
+      body: undefined,
+    });
+    // Requests never carry token material — bearer token is attached in main.
+    for (const call of proxyMock.mock.calls) {
+      expect(Object.keys(call[0])).toEqual(['connectionId', 'method', 'path', 'body']);
+    }
+
+    const state = useOrchestratorStore.getState();
+    expect(state.fleetRuns.map((r) => [r.item_id, r.hostId, r.hostName])).toEqual([
+      ['a-1', 'conn-1', 'alpha'],
+      ['b-1', 'conn-2', 'beta'],
+    ]);
+    expect(state.health['conn-1']).toBe('healthy');
+    expect(state.health['conn-3']).toBe('unreachable');
+    expect(state.fleetHostErrors['conn-3']).toBe('connection refused');
+    expect(state.fleetLoading).toBe(false);
+  });
+
+  test('unreachable host (network failure, status null) is marked unreachable while others succeed', async () => {
+    proxyMock.mockImplementation(async (request) => {
+      if (request.connectionId === 'conn-2') {
+        throw new Error('fetch failed');
+      }
+      return jsonResponse({ runs: [makeRun('ok-1')] });
+    });
+    await useOrchestratorStore.getState().refreshAllHostsRuns();
+    const state = useOrchestratorStore.getState();
+    expect(state.fleetRuns).toHaveLength(2);
+    expect(state.health['conn-2']).toBe('unreachable');
+    expect(state.fleetHostErrors['conn-2']).toBe('fetch failed');
+  });
+
+  test('fetchRunDetail and fetchLogs accept an explicit host connectionId', async () => {
+    proxyMock.mockImplementation(async (request) => {
+      if (request.path.startsWith('/runs/item-9/logs')) {
+        return jsonResponse({ lines: ['line from beta'] });
+      }
+      return jsonResponse({
+        ...makeRun('item-9'),
+        steps: [{ activity: 'Log', status: 'success', duration_ms: 12 }],
+      });
+    });
+
+    await useOrchestratorStore.getState().fetchRunDetail('item-9', 'conn-2');
+    const logs = await useOrchestratorStore.getState().fetchLogs('item-9', 100, 'conn-2');
+
+    expect(proxyMock.mock.calls[0][0]).toMatchObject({
+      connectionId: 'conn-2',
+      path: '/runs/item-9',
+    });
+    expect(proxyMock.mock.calls[1][0]).toMatchObject({
+      connectionId: 'conn-2',
+      path: '/runs/item-9/logs?tail=100',
+    });
+    expect(useOrchestratorStore.getState().runDetail?.steps?.[0].duration_ms).toBe(12);
+    expect(logs.lines).toEqual(['line from beta']);
   });
 });

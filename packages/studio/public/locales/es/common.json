@@ -1709,6 +1709,17 @@
       "autoRefresh5": "Cada 5 s",
       "autoRefresh15": "Cada 15 s"
     },
+    "fleet": {
+      "open": "Comparar hosts",
+      "close": "Vista de un host",
+      "hostFilter": "Filtrar por host",
+      "allHosts": "Todos los hosts",
+      "queue": "Cola",
+      "compareTitle": "Estado y duración por cola según host",
+      "runsTitle": "Ejecuciones en todos los hosts",
+      "empty": "No se encontraron ejecuciones en los hosts seleccionados.",
+      "detailForHost": "Detalle de ejecución en {{host}}"
+    },
     "queues": {
       "refresh": "Actualizar",
       "queueLabel": "Cola: {{queue}}",
